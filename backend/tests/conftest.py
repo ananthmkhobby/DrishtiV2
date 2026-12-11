@@ -3,6 +3,7 @@
 import os
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test.db"
+os.environ["OPENAI_API_KEY"] = ""  # tests never spend real AI tokens
 os.environ["SKIP_AUTH"] = "true"
 os.environ["ENVIRONMENT"] = "test"
 os.environ["USE_S3"] = "false"
@@ -63,3 +64,12 @@ async def client(db: AsyncSession):
 
 # Reusable factory helpers for tests
 TEACHER_ID = "11111111-1111-1111-1111-111111111111"
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limits():
+    """Rate-limit counters live in memory for the whole test session: start every test with a clean slate."""
+    from app import ratelimit
+
+    ratelimit.limiter.memory.data.clear()
+    yield

@@ -56,3 +56,6 @@ def new_link_code() -> str:
 
 def hash_link_code(code: str) -> str:
     return hashlib.sha256(code.strip().upper().encode()).hexdigest()
+
+
+create_teacher_token = create_guardian_token  # older tests and scripts still use this name

@@ -126,6 +126,23 @@ class Settings(BaseSettings):
     local_whisper_enabled: bool = True
     local_whisper_url: str = "http://localhost:8080"
 
+    # ── Used by the street (rides, quests, races, duels, market) ported from the ACI project ───────────────
+    redis_url: str = "redis://localhost:6379/0"
+    rate_limit_redis: bool = False  # share rate-limit counters between instances through REDIS_URL
+    trusted_proxy_hops: int = 0  # reverse proxies in front; only then is X-Forwarded-For believed
+    # A tiny in-process cache for reads many children ask for at once (a showdown's team bar, the street fair meter). Off = always exact.
+    ttl_cache: bool = True
+    # Classmates on Neighbourhood Lane (presence only: avatars and positions, never any text).
+    presence_max_room: int = 30
+    presence_tick_sec: float = 0.2
+    presence_idle_sec: int = 120
+    # Privacy: homework photos are deleted after this many days (0 = keep forever). The text of what was read is kept.
+    photo_retention_days: int = 30
+    openai_model_default: str = "gpt-4o"
+    openai_model_mini: str = "gpt-4o-mini"
+    ai_max_retries: int = 3
+    ai_request_timeout_sec: int = 60
+
     # Parent onboarding (QR in the box -> /register -> code on the tablet -> first WhatsApp message).
     # How long the code shown after registering stays valid (the box may sit a while before it is opened).
     registration_code_ttl_hours: int = 72

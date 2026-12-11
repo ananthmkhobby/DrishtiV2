@@ -9,6 +9,12 @@ from app.models.practice_attempt_summary import PracticeAttemptSummary
 from app.models.misconception import Misconception
 from app.models.textbook import Textbook
 from app.models.town import FriendCode, Friendship, TownLog
+from app.models.adventure import ChildSkill, ContentCache, DailyPlan, FriendChat
+from app.models.market import DeliveryJob, MarketOrder, Showdown
+from app.models.buddy import Buddy, BuddyInvite, Duel, Race
+from app.models.learner import ChildLearnerProfile, ChildTopicState, LearningEvent
+from app.models.practice_tutor_message import PracticeTutorMessage
+from app.models.question_ai_cache import QuestionAICache
 
 __all__ = [
     "Base",

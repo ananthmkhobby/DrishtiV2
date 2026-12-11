@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Uuid, false, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Uuid, false, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -36,4 +36,14 @@ class Child(Base):
     town_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     reward_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reward_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # A parent's recorded yes to the child's learning profile (daily adventures, mood check-ins). NULL = not given yet.
+    consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    consent_version: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # Profile (set by the parent): used to pick examples that suit the child. Interests come from a fixed list (app/services/personalise.py).
+    interests: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    city: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    area: Mapped[str | None] = mapped_column(String(40), nullable=True)  # a locality name, never an address
+    # Neighbourhood Lane with classmates: children who share a school code can see each other's avatars, only when a parent switched it on.
+    school_code: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
+    multiplayer_ok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

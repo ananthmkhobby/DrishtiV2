@@ -36,7 +36,7 @@ from app.config import Settings, get_settings
 from app.data.coach_cards import card_for
 from app.homework_text import guess_meta, pdf_text, split_questions
 from app.school_note import parse_note, task_title
-from app.services import practice_service
+from app.services import personalise, practice_service
 from app.services.misconception_library import parse_grade
 from app.uploads import read_limited
 from app.security import (
@@ -58,6 +58,11 @@ class ChildIn(BaseModel):
     reward_minutes: int | None = Field(default=None, ge=0, le=240)
     reward_label: str | None = Field(default=None, max_length=80)
     answer_after_tries: int | None = Field(default=None, ge=1, le=10)
+    interests: list[str] | None = Field(default=None, max_length=10)
+    city: str | None = Field(default=None, max_length=40)
+    area: str | None = Field(default=None, max_length=40)
+    school_code: str | None = Field(default=None, max_length=20)  # "" clears it
+    multiplayer_ok: bool | None = None
 
 
 class ChildPatch(BaseModel):
@@ -69,6 +74,11 @@ class ChildPatch(BaseModel):
     reward_minutes: int | None = Field(default=None, ge=0, le=240)  # 0 turns the reward off
     reward_label: str | None = Field(default=None, max_length=80)
     answer_after_tries: int | None = Field(default=None, ge=0, le=10)  # 0 = never show the answer
+    interests: list[str] | None = Field(default=None, max_length=10)
+    city: str | None = Field(default=None, max_length=40)
+    area: str | None = Field(default=None, max_length=40)
+    school_code: str | None = Field(default=None, max_length=20)  # "" clears it
+    multiplayer_ok: bool | None = None
 
 
 class ChildOut(BaseModel):
@@ -82,6 +92,11 @@ class ChildOut(BaseModel):
     reward_minutes: int | None = None
     reward_label: str | None = None
     answer_after_tries: int | None = None
+    interests: list[str] = []
+    city: str | None = None
+    area: str | None = None
+    school_code: str | None = None
+    multiplayer_ok: bool = False
 
 
 class QuestionIn(BaseModel):
@@ -133,7 +148,29 @@ class StartOut(BaseModel):
 def _child_out(c: Child) -> ChildOut:
     return ChildOut(id=c.id, name=c.name, grade=c.grade, avatar=c.avatar, has_pin=bool(c.pin_hash), age=c.age, school=c.school,
                     reward_minutes=c.reward_minutes or None, reward_label=c.reward_label,
-                    answer_after_tries=c.answer_after_tries)
+                    answer_after_tries=c.answer_after_tries, interests=list(c.interests or []), city=c.city, area=c.area,
+                    school_code=c.school_code, multiplayer_ok=bool(c.multiplayer_ok))
+
+
+def _apply_profile(c: Child, body) -> None:
+    """Validate and store the profile fields a parent sent. Anything that isn't allowed is a clear 422, nothing is half saved."""
+    try:
+        if body.interests is not None:
+            c.interests = personalise.clean_interests(body.interests)
+        if body.city is not None:
+            c.city = personalise.clean_place(body.city, "City")
+        if body.area is not None:
+            c.area = personalise.clean_place(body.area, "Area")
+        if body.school_code is not None:
+            c.school_code = personalise.clean_school_code(body.school_code)
+    except personalise.ProfileError as exc:
+        raise ACIError("BAD_PROFILE", str(exc), 422) from exc
+    if body.multiplayer_ok is not None:
+        if body.multiplayer_ok and not c.school_code:
+            raise ACIError("SCHOOL_CODE_NEEDED", "Add the school code first, so your child only appears to classmates.", 422)
+        c.multiplayer_ok = body.multiplayer_ok
+    if not c.school_code:
+        c.multiplayer_ok = False  # no school, no classmates
 
 
 async def _child_for(db, child_id: uuid.UUID, p: Principal) -> Child:
@@ -235,6 +272,7 @@ async def add_child(body: ChildIn, db: DB, tid: CurrentGuardian):
         pin_hash=hash_password(body.pin) if body.pin else None,
         reward_minutes=body.reward_minutes or None, reward_label=(body.reward_label or "").strip() or None,
     )
+    _apply_profile(c, body)
     db.add(c)
     await db.commit()
     return _child_out(c)
@@ -257,6 +295,7 @@ async def update_child(child_id: uuid.UUID, body: ChildPatch, db: DB, p: AnyPrin
         c.pin_hash = None
     elif body.pin:
         c.pin_hash = hash_password(body.pin)
+    _apply_profile(c, body)
     await db.commit()
     return _child_out(c)
 
