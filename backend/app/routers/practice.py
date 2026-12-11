@@ -1,0 +1,237 @@
+"""
+The child's side of guided practice: upload a photo of the page, read the graded attempt,
+and ask for the hint after the counter-question. Homework, stations and progress live in family.py.
+"""
+import hashlib
+import logging
+import uuid
+
+from fastapi import APIRouter, BackgroundTasks, File, UploadFile
+from sqlalchemy import func, select
+
+from app import demo  # DEMO
+from app.config import get_settings
+from app.dependencies import DB, AttemptAny, StationAny
+from app.exceptions import ACIError
+from app.models.practice_attempt import PracticeAttempt
+from app.models.practice_question import PracticeQuestion
+from app.models.practice_station import PracticeStation
+from app.models.session import Session
+from app.schemas.practice import PracticeAttemptResponse
+from app.services import practice_service, storage_service
+from app.services.misconception_library import parse_grade
+from app.uploads import read_audio, read_image
+
+logger = logging.getLogger(__name__)
+router = APIRouter(tags=["Guided Practice"])
+
+_ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/jpg"}
+_ALLOWED_AUDIO_CONTENT_TYPES = {"audio/webm", "audio/ogg", "audio/mp4", "audio/wav", "audio/mpeg"}
+
+
+async def _read_attempt_media(
+    image: UploadFile | None, audio: UploadFile | None,
+) -> tuple[bytes | None, bytes | None]:
+    """
+    Exactly one of image/audio must be provided — a written capture (photo
+    of notebook work) or a spoken answer (for theory/conceptual questions
+    with nothing to photograph). Shared by both attempt-creation endpoints.
+    """
+    if image is not None and audio is not None:
+        raise ACIError("AMBIGUOUS_INPUT", "Provide either an image or audio, not both", 400)
+    if image is not None:
+        if image.content_type not in _ALLOWED_CONTENT_TYPES:
+            raise ACIError("INVALID_IMAGE_TYPE", "Only JPEG and PNG images are accepted", 400)
+        return await read_image(image), None
+    if audio is not None:
+        if audio.content_type not in _ALLOWED_AUDIO_CONTENT_TYPES:
+            raise ACIError("INVALID_AUDIO_TYPE", "Unsupported audio format", 400)
+        return None, await read_audio(audio)
+    raise ACIError("NO_CAPTURE_PROVIDED", "Provide either an image or audio capture", 400)
+
+
+async def _persist_attempt(
+    db: DB, question: PracticeQuestion, image_bytes: bytes | None, audio_bytes: bytes | None,
+    student_label: str | None, station_id: uuid.UUID | None,
+) -> PracticeAttempt:
+    from datetime import datetime, timezone
+
+    prior_count = (
+        await db.execute(
+            select(func.count()).select_from(PracticeAttempt).where(PracticeAttempt.question_id == question.id)
+        )
+    ).scalar_one()
+    attempt_no = prior_count + 1
+    attempt_id = uuid.uuid4()
+
+    if audio_bytes is not None:
+        input_type = "audio"
+        image_path = None
+        image_size_kb = None
+        audio_path = await storage_service.save_practice_attempt_audio(
+            question.session_id, str(attempt_id), audio_bytes,
+        )
+    else:
+        input_type = "image"
+        audio_path = None
+        image_path = await storage_service.save_practice_attempt_image(
+            question.session_id, str(attempt_id), image_bytes,
+        )
+        image_size_kb = int(len(image_bytes) / 1024)
+
+    attempt = PracticeAttempt(
+        id=attempt_id,
+        question_id=question.id,
+        session_id=question.session_id,
+        station_id=station_id,
+        attempt_no=attempt_no,
+        student_label=student_label,
+        input_type=input_type,
+        image_path=image_path,
+        image_size_kb=image_size_kb,
+        audio_path=audio_path,
+        captured_at=datetime.now(timezone.utc),
+        status="processing",
+    )
+    db.add(attempt)
+    await db.commit()
+    await db.refresh(attempt)
+    return attempt
+
+
+async def _run_attempt_background(attempt_id: uuid.UUID):
+    from app.database import _get_session_factory
+    factory = _get_session_factory()
+    async with factory() as db:
+        try:
+            if demo.enabled(get_settings()):  # DEMO
+                attempt = await demo.grade_attempt(attempt_id, db)  # DEMO
+            else:
+                attempt = await practice_service.process_attempt(attempt_id, db)
+            # Bound the raw attempt history. Best-effort: a pruning failure must not fail a graded attempt.
+            try:
+                await practice_service.prune_old_attempts_with_summary(
+                    db, attempt.question_id, attempt.station_id,
+                )
+            except Exception:
+                logger.exception("Attempt-history pruning failed for question %s", attempt.question_id)
+        except Exception:
+            logger.exception("Background practice-attempt processing failed for %s", attempt_id)
+            try:
+                failed = await db.get(PracticeAttempt, attempt_id)
+                if failed:
+                    failed.status = "failed"
+                    failed.error_message = "internal_error"
+                    await db.commit()
+            except Exception:
+                logger.exception("Also failed to mark attempt %s as failed", attempt_id)
+
+
+@router.get("/practice-attempts/{attempt_id}", response_model=PracticeAttemptResponse)
+async def get_attempt(attempt_id: uuid.UUID, db: DB, p: AttemptAny):
+    attempt = await db.get(PracticeAttempt, attempt_id)
+    if not attempt:
+        raise ACIError("ATTEMPT_NOT_FOUND", "Practice attempt not found", 404)
+    return PracticeAttemptResponse.from_orm(attempt)
+
+
+async def _grade_of(db, attempt) -> int | None:
+    """The homework's grade as a number, so hints speak at the child's level."""
+    sess = await db.get(Session, attempt.session_id)
+    return parse_grade(sess.grade) if sess else None
+
+
+@router.post("/practice-attempts/{attempt_id}/skip-explanation", response_model=PracticeAttemptResponse)
+async def skip_explanation(attempt_id: uuid.UUID, db: DB, p: AttemptAny):
+    """
+    A student who doesn't want to (or can't, e.g. no working mic) respond
+    to the counter-question — gives them the real hint immediately instead
+    of leaving them stuck with only a question and no way to answer it.
+    """
+    attempt = await db.get(PracticeAttempt, attempt_id)
+    if not attempt:
+        raise ACIError("ATTEMPT_NOT_FOUND", "Practice attempt not found", 404)
+    if not attempt.counter_question:
+        raise ACIError("NO_COUNTER_QUESTION", "This attempt has no counter-question awaiting a response", 409)
+    if attempt.explanation_outcome is not None:
+        raise ACIError("ALREADY_EXPLAINED", "This attempt's counter-question was already answered", 409)
+
+    question = await db.get(PracticeQuestion, attempt.question_id)
+    if not question:
+        raise ACIError("QUESTION_NOT_FOUND", "The attempt's question no longer exists", 404)
+
+    attempt.explanation_outcome = "skipped"
+    settings = get_settings()
+    if demo.enabled(settings):  # DEMO
+        attempt.hint_text, attempt.hint_level = demo.hint_text(), 1  # DEMO
+        await db.commit()  # DEMO
+        await db.refresh(attempt)  # DEMO
+        return PracticeAttemptResponse.from_orm(attempt)  # DEMO
+    validation = {"validation_status": attempt.validation_status, "misconception_code": attempt.misconception_code}
+    hint_text, effective_level = await practice_service.generate_safe_hint(
+        question, 1, validation, grade=await _grade_of(db, attempt),
+        ollama_base_url=settings.ollama_base_url,
+        ollama_model=settings.ollama_brain_model,
+        openai_api_key=settings.openai_api_key or "",
+        local_enabled=settings.practice_local_llm_enabled,
+    )
+    attempt.hint_text = hint_text
+    attempt.hint_level = effective_level
+    attempt.hint_hash = hashlib.sha256(hint_text.encode()).hexdigest()[:16]
+
+    await db.commit()
+    await db.refresh(attempt)
+    return PracticeAttemptResponse.from_orm(attempt)
+
+
+async def _resolve_station(db: DB, station_id: uuid.UUID) -> PracticeStation:
+    station = await db.get(PracticeStation, station_id)
+    if not station:
+        raise ACIError("STATION_NOT_FOUND", "Practice station not found", 404)
+    return station
+
+
+@router.post(
+    "/practice-stations/{station_id}/attempts",
+    status_code=202,
+    response_model=PracticeAttemptResponse,
+)
+async def create_station_attempt(
+    station_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
+    db: DB,
+    p: StationAny,
+    image: UploadFile | None = File(None),
+    audio: UploadFile | None = File(None),
+):
+    """
+    Periodic auto-capture upload from a station's device — no question_id
+    in the request, the station's currently-assigned active_question_id
+    decides it, so the capturing device never needs to know or re-select it.
+    Accepts either a photo (written work) or a spoken answer.
+    """
+    station = await _resolve_station(db, station_id)
+    if not station.active_question_id:
+        raise ACIError(
+            "NO_ACTIVE_QUESTION",
+            "There is no question to work on right now.",
+            409,
+        )
+    question = await db.get(PracticeQuestion, station.active_question_id)
+    if not question:
+        raise ACIError("QUESTION_NOT_FOUND", "The station's assigned question no longer exists", 404)
+    if question.status != "approved":
+        raise ACIError("QUESTION_NOT_APPROVED", "This question isn't ready yet", 409)
+
+    image_bytes, audio_bytes = await _read_attempt_media(image, audio)
+
+    attempt = await _persist_attempt(
+        db, question, image_bytes, audio_bytes, station.label, station_id=station.id,
+    )
+
+    from datetime import datetime, timezone
+    station.last_capture_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    background_tasks.add_task(_run_attempt_background, attempt.id)
+    return PracticeAttemptResponse.from_orm(attempt)

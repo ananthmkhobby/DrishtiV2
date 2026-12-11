@@ -1,0 +1,24 @@
+{
+  "voice": "coral",
+  "style": "Speak as a warm, kind older-sister storyteller talking to a young child. Indian English accent, melodious and musical intonation, clear and unhurried, with natural pauses between sentences.",
+  "moods": {
+    "happy": "Bright, smiling and cheerful.",
+    "excited": "Excited and proud, with rising energy.",
+    "gentle": "Soft, soothing and reassuring, a little slower.",
+    "curious": "Wondering and curious, with lifting intonation.",
+    "playful": "Playful and giggly.",
+    "calm": "Calm, clear and slow."
+  },
+  "lines": [
+    { "id": "wake", "mood": "happy", "text": "Hi there! I'm so happy to see you! Who's here today?" },
+    { "id": "pin_enter", "mood": "calm", "text": "Type your secret code to come in." },
+    { "id": "pin_make", "mood": "happy", "text": "Let's make a secret code, just for you! Pick four numbers you'll remember." },
+    { "id": "pin_wrong", "mood": "gentle", "text": "Oops, that's not quite it. Let's try again!" },
+    { "id": "offline", "mood": "gentle", "text": "I can't reach the internet right now. Let's try again in a moment!" },
+    { "id": "learn_prompt", "mood": "curious", "text": "Show me a page from your book, and I'll help you understand it!" },
+    { "id": "praise_1", "mood": "excited", "text": "Wow, you got it! That was amazing. I'm so proud of you!" },
+    { "id": "praise_2", "mood": "excited", "text": "Fantastic! You are so clever!" },
+    { "id": "comfort_1", "mood": "gentle", "text": "That's okay. Everyone makes mistakes. Let's try it together, nice and slow." },
+    { "id": "goodbye", "mood": "happy", "text": "Bye bye! See you soon!" }
+  ]
+}

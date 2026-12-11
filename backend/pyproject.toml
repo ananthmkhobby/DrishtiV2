@@ -1,0 +1,82 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aci-backend"
+version = "0.1.0"
+description = "Drishti – homework and concept learning for children, set by their guardian – FastAPI backend"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "sqlalchemy[asyncio]>=2.0.0",
+    "asyncpg>=0.29.0",
+    "alembic>=1.13.0",
+    "pydantic-settings>=2.3.0",
+    "python-multipart>=0.0.9",
+    "python-jose[cryptography]>=3.3.0",
+    "bcrypt>=4.0",
+    "boto3>=1.34.0",
+    "aiofiles>=23.2.0",
+    # Image checks on the child's page photo (blur, light, blank)
+    "opencv-python-headless>=4.9.0",
+    "numpy>=1.26.0",
+    # PDF text extraction for homework uploads
+    "pdfplumber>=0.10.0",
+    # HTTP client for calling the local Ollama API (hints and grading)
+    "httpx>=0.27.0",
+    # Deterministic arithmetic/algebra equivalence checking for ThinkStep
+    # guided practice (Gate D) — must run before any LLM call, not optional.
+    "sympy>=1.12",
+    # Lightweight (no ML weights, unlike paddleocr below) — used for
+    # cardinal-rotation (90/180/270°) photo-orientation correction ahead of
+    # both the guided-practice grading pipeline and the AI Tutor's vision
+    # calls (practice_engine.auto_orient). Moved out of the [ocr] extra
+    # (which the Dockerfile doesn't install) since this one specific use is
+    # core to guided practice, not an optional heavier OCR engine — still
+    # requires the `tesseract-ocr` system binary, which the Dockerfile's
+    # runtime stage already installs; auto_orient no-ops gracefully if
+    # either piece is missing (e.g. a Pi that hasn't installed it yet).
+    "pytesseract>=0.3.10",
+    "Pillow>=10.3.0",
+    # Offline reading of photographed pages (app/ocr/scan_pipeline.py): fast PP-OCR models, ~30 MB, no internet needed.
+    # Without them the pipeline falls back to Tesseract, then to AI for the whole page.
+    "rapidocr>=3.0.0",
+    "onnxruntime>=1.18.0",
+    # Draws the QR code printed in the box (scripts/make_qr.py)
+    "segno>=1.6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.0",
+    "httpx>=0.27.0",
+    "aiosqlite>=0.20.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.4.0",
+]
+
+# AI generation — install with: pip install "aci-backend[ai]"
+# Requires OPENAI_API_KEY env var.  Without this group the service falls back
+# to placeholder outputs (useful for local dev and tests).
+ai = [
+    "openai>=1.30.0",
+]
+
+# Install everything: pip install "aci-backend[ai,dev]"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
