@@ -310,7 +310,7 @@ function Homework({ child, pin, initialTab, onAsk, onBack, onLost }: { child: Ch
     try {
       const r = await startHomework(child.id, hw.homework_id, pin);
       setStation(r.access_token, r.station_id);
-      router.push(stand ? "/learn?stand=1" : "/learn");
+      router.push(`/learn?child=${child.id}${stand ? "&stand=1" : ""}`);
     } catch (e) {
       onLost(e);
       setError(e instanceof ApiError ? e.message : "Something went wrong. Try again.");

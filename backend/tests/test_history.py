@@ -121,7 +121,7 @@ async def test_list_summarises_each_homework(client: AsyncClient, db: AsyncSessi
     item = (await w.list())["items"][0]
     assert (item["title"], item["total"], item["solved"], item["status"]) == ("Maths p.12", 3, 2, "in_progress")
     assert item["revisit"] == 1
-    assert item["summary"] == "You finished 2 of 3 questions, 2 on your own. 1 is worth another look."
+    assert item["summary"] == "You finished 2 of 3 questions, 2 on your own. 1 needs revision."
     assert item["last_worked"].startswith("2026-11-01T09:04")
 
 
@@ -152,7 +152,7 @@ async def test_detail_shows_own_work_and_how_each_question_ended(client: AsyncCl
     assert qs["Question 1"]["my_steps"] == ["20 - 8 = 12"], "the working that solved it, not the earlier slip"
     assert qs["Question 1"]["tries"] == 2 and qs["Question 1"]["struggled_with"]
     assert r["solved"] == 4 and r["total"] == 4
-    assert "worth another look" in r["summary"]
+    assert "revision" in r["summary"]
 
 
 @pytest.mark.asyncio

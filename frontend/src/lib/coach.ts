@@ -23,6 +23,8 @@ export interface Coach {
   steps: StepView[];
   /** Counter-question is waiting for the student to move on to the hint. */
   canAskHint: boolean;
+  /** The guided rounds are over: show the answer (and the question is marked for revision). */
+  handOver?: boolean;
 }
 
 export const IDLE: Coach = { tone: "idle", headline: "Start writing", detail: "Hold the page in view. I'll follow along.", steps: [], canAskHint: false };
@@ -62,6 +64,8 @@ export function stepViews(a: Attempt): StepView[] {
   });
 }
 
+const NOTHING_YET = new Set(["no_progress_made", "no_relevant_content", "insufficient_explanation", "insufficient_information", "off_topic_content"]);
+
 export function toCoach(a: Attempt | null | undefined): Coach {
   if (!a) return IDLE;
   if (a.status === "processing") return READING;
@@ -80,9 +84,20 @@ export function toCoach(a: Attempt | null | undefined): Coach {
     case "solved":
       return { tone: "done", headline: "You got it!", detail: "Every step leads to the answer.", steps, canAskHint: false };
     case "progressing":
+      // "progressing" also covers work the grader could not credit yet: no praise for that.
+      if (NOTHING_YET.has(a.validation_reason_code ?? "")) {
+        return { tone: "working", headline: "I can't see an answer yet", detail: "Write what you know, even a little. Or say hint and I'll give you a clue.", steps, canAskHint: false };
+      }
       return { tone: "good", headline: "Looking good", detail: "Keep going. Your steps make sense so far.", steps, canAskHint: false };
     case "stuck":
     case "misconception": {
+      // Guided help: what the child wrote, the textbook's idea, and one question that leads on.
+      if (a.hint_text && a.hint_level && !a.counter_question) {
+        return { tone: "check", headline: "Let's work it out together", hint: a.hint_text, steps, canAskHint: false };
+      }
+      if (a.validation_reason_code === "non_answer") {
+        return { tone: "check", headline: "That's okay, let's start together", detail: "Not knowing is fine. Here is a small clue.", hint: a.hint_text ?? undefined, steps, canAskHint: false };
+      }
       const waiting = !!a.counter_question && a.explanation_outcome == null;
       const where = a.error_step_index != null ? `Check step ${a.error_step_index + 1}.` : "Check your last step.";
       return {
@@ -94,6 +109,8 @@ export function toCoach(a: Attempt | null | undefined): Coach {
         canAskHint: waiting,
       };
     }
+    case "revision":
+      return { tone: "help", headline: "Let's look at the answer together", detail: a.hint_text ?? "You worked hard on this one.", steps, canAskHint: false, handOver: true };
     case "guardian_required":
       return { tone: "help", headline: "Let's get a grown-up", detail: "This one needs a person. Ask your parent or guardian to sit with you.", steps, canAskHint: false };
     default:

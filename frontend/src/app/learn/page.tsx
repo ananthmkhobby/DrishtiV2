@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { getStationId, getToken, revealAnswer, setStation } from "@/lib/api";
+import { getStationId, getToken, revealAnswer, explainAnswer, setStation } from "@/lib/api";
 import { useCamera } from "@/hooks/useCamera";
 import { useLiveCoach } from "@/hooks/useLiveCoach";
 import { Prompter } from "@/components/Prompter";
@@ -17,6 +17,7 @@ export default function LearnPage() {
   const router = useRouter();
   const [stationId, setStationId] = useState<string | null>(null);
   const [stand, setStand] = useState(false);
+  const [childId, setChildId] = useState<string | null>(null);
 
   useEffect(() => {
     const token = getToken("station");
@@ -25,26 +26,30 @@ export default function LearnPage() {
     else {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage and the address are only readable after mount
       setStationId(id);
-      setStand(new URLSearchParams(window.location.search).get("stand") === "1");
+      const q = new URLSearchParams(window.location.search);
+      setStand(q.get("stand") === "1");
+      setChildId(q.get("child"));
     }
   }, [router]);
 
   if (!stationId) return null;
-  return <Learn stationId={stationId} stand={stand} onExit={() => { setStation(null, null); router.replace("/"); }} />;
+  return <Learn stationId={stationId} stand={stand} childId={childId} onExit={() => { setStation(null, null); router.replace("/"); }} />;
 }
 
 /** `stand`: a phone propped up with the front camera on the student and the desk: the phone talks, listens for short commands, and keeps the screen on. */
-function Learn({ stationId, stand, onExit }: { stationId: string; stand: boolean; onExit: () => void }) {
+function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand: boolean; childId: string | null; onExit: () => void }) {
   const { videoRef, state, retry, startSample } = useCamera(stand ? "user" : "environment");
   const [started, setStarted] = useState(!stand); // a stand starts after the student presses Start (sound and mic need a tap first)
   const [paused, setPaused] = useState(false);
   // A concept opens on its lesson (until the first question is solved); null = not known yet. No looking while it's open.
   const [lessonOpen, setLessonOpen] = useState<boolean | null>(null);
-  const { coach, looking, note, reading, frameUrl, progress, error, authLost, askHint, checkNow, goNext } = useLiveCoach(stationId, videoRef, state === "ready" && lessonOpen === false && started);
-  const voice = useSpeech();
+  const voice = useSpeech({ childId: childId ?? undefined });
+  const [shown, setShown] = useState<{ answer: string; steps: string[] } | null>(null);
+  const [explaining, setExplaining] = useState(false);
+  const { coach, looking, note, reading, frameUrl, progress, error, authLost, askHint, askHelp, checkNow, goNext } = useLiveCoach(stationId, videoRef, state === "ready" && lessonOpen === false && started, { stand, hold: voice.speaking || voice.pending || explaining || !!shown });
   const wake = useWakeLock(stand && started);
   const lastSpoken = useRef("");
-  const say = useCallback((text: string) => { lastSpoken.current = text; voice.speak(speakable(text)); }, [voice]);
+  const say = useCallback((text: string) => { lastSpoken.current = text; voice.speak(speakable(text), "teacher"); }, [voice]);
   const questionLine = progress?.question_text ? `Question ${Math.max(progress.position, 1)} of ${progress.total}. ${progress.question_text}` : "";
 
   // The phone reads each new question aloud, then what the coach finds in the student's work.
@@ -60,17 +65,46 @@ function Learn({ stationId, stand, onExit }: { stationId: string; stand: boolean
     const line = [coach.headline, coach.detail, coach.question && `Think about this. ${coach.question}`, coach.hint && `Here is a hint. ${coach.hint}`].filter(Boolean).join(" ");
     if (line === spokenCoach.current) return;
     spokenCoach.current = line;
-    voice.speak(speakable(line));
+    voice.speak(speakable(line), "teacher");
   }, [stand, started, coach, voice]);
 
+  const [revealError, setRevealError] = useState("");
+  // Each time the child says "I don't understand", the AI explains again in simpler words. Kept per question; the server gets the earlier ones.
+  const [explained, setExplained] = useState<string[]>([]);
+  const reveal = async () => {
+    setRevealError("");
+    try { setShown(await revealAnswer(stationId)); setExplained([]); } catch (e) { setRevealError(e instanceof Error ? e.message : "Couldn't show it."); }
+  };
+  const explainSimpler = useCallback(async () => {
+    if (explaining) return;
+    setExplaining(true);
+    try {
+      const r = await explainAnswer(stationId, explained);
+      setExplained((e) => [...e, r.text]);
+      say(r.text);
+    } catch (e) { say(e instanceof Error ? e.message : "I couldn't explain it just now."); }
+    finally { setExplaining(false); }
+  }, [stationId, explained, explaining, say]);
+  const next = () => { setShown(null); setExplained([]); void goNext(); };
+  // After the guided rounds the answer is shown automatically (and the question is marked for the parent to revise).
+  const handedOver = useRef<string | null>(null);
+  useEffect(() => {
+    if (!coach.handOver || shown || !progress?.question_id || handedOver.current === progress.question_id) return;
+    handedOver.current = progress.question_id;
+    void reveal();
+  }, [coach.handOver, shown, progress?.question_id]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const onCommand = useCallback((c: StandCommand) => {
-    if (c === "hint") { if (coach.canAskHint) void askHint(); else voice.speak("Write a little more first, then I'll look."); }
+    if (c === "hint") { if (coach.canAskHint) void askHint(); else void askHelp(); }
     else if (c === "check") { checkNow(); voice.speak("Okay, looking."); }
     else if (c === "next") { void goNext(); }
     else if (c === "repeat") { say(questionLine || lastSpoken.current); }
-    else if (c === "stop") onExit();
-  }, [coach.canAskHint, askHint, checkNow, goNext, say, questionLine, onExit, voice]);
-  const listener = useCommandListener(stand && started && lessonOpen === false, paused || voice.speaking || voice.pending, onCommand);
+    else if (c === "simpler") { if (shown) void explainSimpler(); else voice.speak("Ask for the answer first, then I can explain it."); }
+    else if (c === "stop") { voice.stop(); onExit(); }
+  }, [coach.canAskHint, askHint, askHelp, checkNow, goNext, say, questionLine, onExit, voice, shown, explainSimpler]);
+  // While Drishti is guiding (it has just asked a question), what the child says aloud is their answer, not a command.
+  const onSpeech = useCallback((text: string) => { if (coach.tone === "check" && coach.hint && !shown) void askHelp(text); }, [coach.tone, coach.hint, shown, askHelp]);
+  const listener = useCommandListener(stand && started && lessonOpen === false, paused, onCommand, voice.speaking || voice.pending, onSpeech);
   const lesson = progress?.kind === "concept" ? progress.lesson : null;
 
   useEffect(() => {
@@ -83,14 +117,6 @@ function Learn({ stationId, stand, onExit }: { stationId: string; stand: boolean
   }, [authLost, onExit]);
 
   const [showRead, setShowRead] = useState(false);
-  const [shown, setShown] = useState<{ answer: string; steps: string[] } | null>(null);
-  const [revealError, setRevealError] = useState("");
-  const reveal = async () => {
-    setRevealError("");
-    try { setShown(await revealAnswer(stationId)); } catch (e) { setRevealError(e instanceof Error ? e.message : "Couldn't show it."); }
-  };
-  const next = () => { setShown(null); void goNext(); };
-
   if (progress?.done && !shown) return <AllDone title={progress.homework_title} total={progress.total} onExit={onExit} />;
 
   const last = !!progress && progress.solved >= progress.total - 1;
@@ -133,7 +159,7 @@ function Learn({ stationId, stand, onExit }: { stationId: string; stand: boolean
           <StandSetup onStart={() => { setStarted(true); voice.speak("Ready. I will read the first question."); }} onExit={onExit}
             health={{ camera: state === "ready", mic: !listener.supported ? "unsupported" : listener.error === "denied" ? "denied" : "ok", wake: wake.supported ? (wake.active ? "on" : "off") : "unsupported" }} />
         ) : shown ? (
-          <AnswerCard shown={shown} onNext={next} last={last} />
+          <AnswerCard shown={shown} onNext={next} last={last} explained={explained} explaining={explaining} onExplain={() => void explainSimpler()} />
         ) : (
           <Prompter coach={coach} looking={looking} note={note} onHint={askHint} onCheck={checkNow} onNext={goNext} lastQuestion={last} />
         )}
@@ -192,7 +218,7 @@ function ReadPanel({ steps, frameUrl, looking, onClose }: { steps: StepView[]; f
   );
 }
 
-function AnswerCard({ shown, onNext, last }: { shown: { answer: string; steps: string[] }; onNext: () => void; last: boolean }) {
+function AnswerCard({ shown, onNext, last, explained, explaining, onExplain }: { shown: { answer: string; steps: string[] }; onNext: () => void; last: boolean; explained: string[]; explaining: boolean; onExplain: () => void }) {
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-3xl bg-card ring-1 ring-line">
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
@@ -203,6 +229,14 @@ function AnswerCard({ shown, onNext, last }: { shown: { answer: string; steps: s
           </ol>
         )}
         <p className="rounded-2xl bg-good-bg p-4 text-xl text-good"><span className="font-semibold">Answer:</span> {shown.answer}</p>
+        {explained.map((t, i) => (
+          <p key={i} className="rounded-2xl bg-[#eceafd] p-4 text-lg"><span className="font-semibold">{i === 0 ? "In other words:" : "Even simpler:"}</span> {t}</p>
+        ))}
+        {explained.length < 4 ? (
+          <button onClick={onExplain} disabled={explaining} className="h-14 rounded-2xl bg-card text-lg font-semibold text-blue ring-1 ring-blue disabled:opacity-60 active:opacity-80">
+            {explaining ? "Thinking…" : explained.length ? "Still not clear? Explain it simpler" : "I don't understand. Explain it simply"}
+          </button>
+        ) : <p className="text-muted">Still tricky? That&apos;s okay. Ask your parent or teacher to sit with you on this one.</p>}
         <p className="text-muted">This one is done. Try the next one on your own first. You can do it.</p>
       </div>
       <div className="border-t border-line p-4">

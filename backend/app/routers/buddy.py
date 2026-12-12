@@ -258,13 +258,17 @@ _VOICE_MOOD = {
     "curious": "Wondering and curious, with lifting intonation.",
     "proud": "Warm and proud, encouraging.",
     "gentle": "Soft, soothing and reassuring, a little slower.",
+    # A teacher reading a question to a school student: clear, unhurried, stress on the chemical or maths terms, a pause before each new idea.
+    "teacher": "Now read as a patient, friendly school teacher dictating a question to a Class 6 to 10 student: slow and clear, "
+               "a short pause after each sentence and before each equation, say chemical and scientific names carefully and distinctly, "
+               "and lift your voice slightly at the end of a question.",
 }
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
 
 
 class SpeakIn(BaseModel):
     text: str = Field(min_length=1, max_length=700)
-    mood: Literal["happy", "excited", "thinking", "curious", "proud", "gentle"] = "happy"
+    mood: Literal["happy", "excited", "thinking", "curious", "proud", "gentle", "teacher"] = "happy"
 
 
 def _voice_path(settings: Settings, text: str, mood: str) -> Path:

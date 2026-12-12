@@ -6,7 +6,7 @@ import hashlib
 import logging
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, File, UploadFile
+from fastapi import Form, APIRouter, BackgroundTasks, File, UploadFile
 from sqlalchemy import func, select
 
 from app import demo  # DEMO
@@ -203,6 +203,7 @@ async def create_station_attempt(
     p: StationAny,
     image: UploadFile | None = File(None),
     audio: UploadFile | None = File(None),
+    fresh: str = Form("0"),
 ):
     """
     Periodic auto-capture upload from a station's device — no question_id
@@ -231,6 +232,7 @@ async def create_station_attempt(
 
     from datetime import datetime, timezone
     station.last_capture_at = datetime.now(timezone.utc)
+    attempt.latency_ms_breakdown = {"fresh": fresh == "1"}   # the page changed / the child asked to check: a new reply, not a re-look
     await db.commit()
 
     background_tasks.add_task(_run_attempt_background, attempt.id)

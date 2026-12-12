@@ -11,16 +11,18 @@ interface Recognition {
 
 /**
  * Hands-free listening for a phone on a stand. Runs only while `active` (the student has pressed Start and has not paused
- * it) and stays quiet while Drishti is speaking, so it doesn't hear itself. It uses the browser's own speech recognition
+ * it) and stays quiet while Drishti is speaking, so it doesn't act on its own voice (while it speaks only "stop" is accepted, so the child can always cut it off). It uses the browser's own speech recognition
  * (on Chrome for Android the audio goes to Google for that, which is the cost of not pressing a button), and only
  * short exact phrases from standCommands.ts do anything. Nothing it hears is stored by Drishti.
  */
-export function useCommandListener(active: boolean, paused: boolean, onCommand: (c: StandCommand) => void) {
+export function useCommandListener(active: boolean, paused: boolean, onCommand: (c: StandCommand) => void, talking = false, onSpeech?: (text: string) => void) {
   const [heard, setHeard] = useState("");
   const [error, setError] = useState<"" | "denied" | "unsupported">("");
   const [listening, setListening] = useState(false);
   const cb = useRef(onCommand);
-  useEffect(() => { cb.current = onCommand; });
+  const talkingRef = useRef(talking);
+  const say = useRef(onSpeech);
+  useEffect(() => { cb.current = onCommand; talkingRef.current = talking; say.current = onSpeech; });
   const Ctor = typeof window !== "undefined"
     ? ((window as unknown as Record<string, unknown>).SpeechRecognition ?? (window as unknown as Record<string, unknown>).webkitSpeechRecognition) as (new () => Recognition) | undefined
     : undefined;
@@ -44,7 +46,8 @@ export function useCommandListener(active: boolean, paused: boolean, onCommand: 
           if (!text) continue;
           setHeard(text);
           const cmd = parseStandCommand(text);
-          if (cmd) cb.current(cmd);
+          if (cmd && (!talkingRef.current || cmd === "stop")) cb.current(cmd);
+          else if (!cmd && !talkingRef.current && text.split(/\s+/).length >= 2) say.current?.(text);   // a spoken answer to Drishti's question   // while Drishti speaks, only "stop" counts (so it never reacts to its own voice)
         }
       };
       rec.onerror = (e) => { if (e.error === "not-allowed" || e.error === "service-not-allowed") { live = false; setError("denied"); } };

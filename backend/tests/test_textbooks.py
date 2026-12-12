@@ -300,7 +300,175 @@ async def test_whatsapp_chapter_note_becomes_homework_from_the_book(client: Asyn
 
     form, headers = twilio_call(sender, text="Maths: chapter 5 fractions")
     r = await client.post(f"{V1}/whatsapp/twilio", data=form, headers=headers)
-    assert "Chapter 5, 8 practice questions from Mathematics Grade 6, pages 3-5" in r.text, r.text
+    assert "Chapter 5: Fractions, 8 practice questions from Mathematics Grade 6, pages 3-5" in r.text, r.text
     kid = (await client.get(f"{V1}/children", headers=auth(token))).json()[0]["id"]
     hw = (await client.get(f"{V1}/kid/children/{kid}/homework", headers=auth(token))).json()["homework"]
-    assert [(h["title"], h["total"]) for h in hw] == [("Maths: Chapter 5", 8)]
+    assert [(h["title"], h["total"]) for h in hw] == [("Maths: Chapter 5: Fractions", 8)]
+
+
+# ─── Real-world shapes: no colon, no subject, a chapter number that is only a picture, in-text questions ──
+
+NCERT = [
+    "“Facts are not science.”\nCHAPTER\nChemical Reactions\nand Equations\nConsider the following situations of daily life.",
+    "You must have observed that magnesium ribbon burns with a dazzling white flame.",
+    "1.1.1 Writing a Chemical Equation\nChemical equations can be made more concise.",
+    "Questions\n1. Why should a magnesium ribbon be cleaned before burning in air?\n2. Write the balanced equation for the following chemical reactions.",
+    "1.2.2 Decomposition Reaction\nTake about 2 g ferrous sulphate crystals in a dry boiling tube.",
+    "What you have learnt\nA chemical equation represents a chemical reaction.\n"
+    "1. Why should a magnesium ribbon be cleaned before burning in air? Explain it in detail.\n"
+    "2. Write the balanced equation for the following chemical reactions in full.\n3. What does one mean by exothermic and endothermic reactions?\n"
+    "4. Why is respiration considered an exothermic reaction? Explain.\n5. Why do we apply paint on iron articles?",
+]
+
+
+def test_a_message_with_no_colon_or_no_subject_is_still_read():
+    from app.school_note import parse_note
+
+    t = parse_note("Science chapter 1").tasks[0]
+    assert (t.subject, t.chapter) == ("Science", "1")
+    u = parse_note("chapter 1 homework").tasks[0]
+    assert (u.subject, u.chapter) == ("", "1")
+    assert parse_note("Hi").tasks == [] and parse_note("Science is fun").tasks == []
+
+
+def test_a_chapter_number_that_is_only_a_picture_is_found_by_its_sections_and_only_exercise_questions_are_used():
+    from app.homework_from_note import find_chapter
+    from app.school_note import parse_note
+
+    c = find_chapter(fake_book("Science", pages=NCERT), parse_note("Science chapter 1").tasks[0])
+    assert c is not None and c.first == 1 and c.last == 6
+    texts = [q for _, q in c.questions]
+    assert len(texts) == 5 and texts[0].endswith("Explain it in detail.")      # the end-of-chapter ones, not the shorter in-text box
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_chapter_without_colon_or_subject_becomes_homework_and_a_greeting_explains_how(client: AsyncClient, db: AsyncSession):
+    from tests.test_onboarding import auth, twilio_call, verified_parent
+    sender, token = await verified_parent(client)
+    from sqlalchemy import select
+    mum = (await db.execute(select(Teacher).where(Teacher.phone == sender))).scalar_one()
+    book = fake_book("Science", pages=NCERT)
+    book.parent_id = mum.id
+    db.add(book)
+    await db.commit()
+
+    form, headers = twilio_call(sender, text="hi")
+    assert "To add homework" in (await client.post(f"{V1}/whatsapp/twilio", data=form, headers=headers)).text
+    for msg, title in (("Science chapter 1", "Science: Chapter 1"), ("chapter 1 please", "Science: Chapter 1")):
+        form, headers = twilio_call(sender, text=msg)
+        r = await client.post(f"{V1}/whatsapp/twilio", data=form, headers=headers)
+        assert "practice questions from Mathematics Grade 6" in r.text, r.text
+    kid = (await client.get(f"{V1}/children", headers=auth(token))).json()[0]["id"]
+    hw = (await client.get(f"{V1}/kid/children/{kid}/homework", headers=auth(token))).json()["homework"]
+    assert {(h["title"], h["total"]) for h in hw} == {("Science: Chapter 1: Chemical Reactions and Equations", 5)}
+
+
+# ─── Finding the chapter from keywords ────────────────────────────────────────
+
+TWO = [
+    "CHAPTER\nAcids, Bases and Salts\nAcids taste sour. Bases feel soapy. Litmus paper changes colour in acids and bases.",
+    "2.1 Indicators\nTurmeric and litmus are indicators. An acid turns blue litmus red.",
+    "Questions\n1. Name two natural indicators that change colour with acids\n2. What happens to litmus paper in a base solution?\n3. Why is lemon juice sour? Explain.",
+    "CHAPTER\nMetals and Non-metals\nMetals are shiny and conduct heat. Iron rusts when it meets moisture and air.",
+    "3.1 Rusting\nRusting of iron needs both air and water. Painting and galvanising prevent rust.",
+    "Questions\n1. Why does an iron nail rust faster in salty water?\n2. Name two ways of preventing rust on iron articles\n3. Which metal is the best conductor of electricity? Explain.",
+]
+
+
+def test_keywords_find_the_chapter_across_a_book_with_several_chapters_and_inflected_words():
+    from app.homework_from_note import find_chapter
+    from app.school_note import parse_note
+
+    book = fake_book("Science", pages=TWO)
+    for msg, first in (("Science: litmus and indicators", 1), ("Science: how iron rusts", 4), ("Science: preventing rust", 4), ("Science: acids", 1)):
+        c = find_chapter(book, parse_note(msg).tasks[0])
+        assert c is not None and c.first == first, (msg, c and c.first)
+    c = find_chapter(book, parse_note("Science: acids and bases").tasks[0])
+    assert c.title == "Acids, Bases and Salts"
+    assert find_chapter(book, parse_note("Science: photosynthesis").tasks[0]) is None
+    # a note that mixes unrelated words is still matched by the majority, never by one lucky word
+    assert find_chapter(book, parse_note("Science: volcano earthquake rust").tasks[0]) is None
+
+
+def test_an_ambiguous_topic_tells_the_parent_which_other_chapter_also_fits():
+    from app.homework_from_note import find_chapter
+    from app.school_note import parse_note
+
+    c = find_chapter(fake_book("Science", pages=TWO), parse_note("Science: iron litmus air").tasks[0])
+    assert c is not None and c.alt
+
+
+def test_the_best_book_wins_when_a_family_has_two_for_one_subject():
+    from app.homework_from_note import find_chapter
+    from app.school_note import parse_note
+
+    t = parse_note("Science: rusting of iron").tasks[0]
+    a, b = find_chapter(fake_book("Science", pages=NCERT), t), find_chapter(fake_book("Science", pages=TWO), t)
+    assert (a is None or a.score < b.score) and b.first == 4
+
+
+# ─── Answer keys for a book's questions ───────────────────────────────────────
+
+def test_the_ai_answer_is_checked_before_it_becomes_a_key():
+    from app.answer_keys import clean_keys
+
+    good = {"index": 1, "answer_domain": "conceptual", "solution_steps": ["Oxide layer forms", "It must be removed"], "final_answer": "To remove the oxide layer",
+            "common_mistakes": ["Because it is dirty"]}
+    raw = {"keys": [good, {"index": 1, **good}, {"index": 9, **good}, {"index": 2, "final_answer": "", "solution_steps": ["x"]},
+                    {"index": 3, "final_answer": "5", "solution_steps": []}, "junk", {"index": "2", "final_answer": "a", "solution_steps": ["b"]}]}
+    out = clean_keys(raw, 3)
+    assert list(out) == [1] and out[1]["domain"] == "conceptual" and out[1]["mistakes"] == ["Because it is dirty"]
+    assert clean_keys("nonsense", 3) == {} and clean_keys({"keys": None}, 3) == {}
+
+
+@pytest.mark.asyncio
+async def test_keys_are_written_onto_the_questions_that_have_none(client: AsyncClient, db: AsyncSession, monkeypatch):
+    from sqlalchemy import select
+
+    from app import answer_keys
+    from app.models.practice_question import PracticeQuestion
+    from tests.test_onboarding import verified_parent
+
+    sender, token = await verified_parent(client)
+    from app.models.teacher import Teacher
+    mum = (await db.execute(select(Teacher).where(Teacher.phone == sender))).scalar_one()
+    from app.routers import family
+    s = await family._create_homework(db, mum.id, family.HomeworkIn(title="Science: Chapter 1", subject="Science", questions=[
+        family.QuestionIn(text="Why is a magnesium ribbon cleaned before burning?"),
+        family.QuestionIn(text="Name the product formed", final_answer="magnesium oxide", solution_steps=["Mg + O2 gives MgO"]),   # already has a key
+        family.QuestionIn(text="Draw the set-up of the experiment"),
+    ]))
+
+    async def fake(system, user, key, timeout):
+        assert "magnesium ribbon burns" in user and "1. Why is a magnesium ribbon cleaned" in user and "Name the product" not in user
+        return {"keys": [{"index": 1, "answer_domain": "conceptual", "solution_steps": ["A layer of oxide forms on it", "It would block the burning"],
+                          "final_answer": "To remove the oxide layer", "common_mistakes": ["Because it is dirty"]}, None]}
+
+    monkeypatch.setattr("app.services.practice_service._call_generate_llm", fake)
+    assert await answer_keys.fill_keys(s.id, "The magnesium ribbon burns with a dazzling flame.", "k", "Science", "6") == 1
+    rows = (await db.execute(select(PracticeQuestion).where(PracticeQuestion.session_id == s.id).order_by(PracticeQuestion.position))).scalars().all()
+    await db.refresh(rows[0]); await db.refresh(rows[1]); await db.refresh(rows[2])
+    assert rows[0].final_answer == {"text": "To remove the oxide layer"} and rows[0].answer_domain == "conceptual"
+    assert rows[0].known_misconceptions[0]["description"] == "Because it is dirty"
+    assert rows[1].final_answer == {"text": "magnesium oxide"}      # untouched
+    assert rows[2].final_answer is None                              # the AI was not sure: stays key-less, as before
+
+
+@pytest.mark.asyncio
+async def test_a_failing_ai_or_no_key_changes_nothing():
+    import uuid
+
+    from app import answer_keys
+
+    assert await answer_keys.fill_keys(uuid.uuid4(), "text", "") == 0       # nothing to fill, no error
+    answer_keys.schedule(uuid.uuid4(), "text", "")                          # no key: silently does nothing
+    answer_keys.schedule(uuid.uuid4(), "", "k")                             # no book text: silently does nothing
+
+
+def test_a_question_stops_where_the_books_next_box_begins():
+    from app.homework_from_note import find_chapter
+    from app.school_note import parse_note
+
+    book = fake_book("Science", pages=["Chapter 1 Rust\nExercise 1 A\n1. Explain the following terms with one example each. (a) Corrosion (b) Rancidity Group Activity Perform the following test\n2. Why do we apply paint on iron articles?"])
+    c = find_chapter(book, parse_note("Science chapter 1").tasks[0])
+    assert dict(c.questions)[1].endswith("(b) Rancidity") and "Group Activity" not in " ".join(q for _, q in c.questions)

@@ -87,7 +87,7 @@ def _sentence(total: int, solved: int, alone: int, revisit: int) -> str:
         parts.append(f"{alone} on your own")
     text = ", ".join(parts) + "."
     if revisit:
-        text += f" {revisit} {'is' if revisit == 1 else 'are'} worth another look."
+        text += f" {revisit} {'needs' if revisit == 1 else 'need'} revision."
     return text
 
 

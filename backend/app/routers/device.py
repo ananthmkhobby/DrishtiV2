@@ -21,7 +21,8 @@ from app.routers import family, practice
 
 router = APIRouter(tags=["Device"])
 
-_GUIDANCE = {"solved", "progressing", "stuck", "misconception", "guardian_required"}
+_NOTHING_YET = {"no_progress_made", "no_relevant_content", "insufficient_explanation", "insufficient_information", "off_topic_content"}
+_GUIDANCE = {"solved", "progressing", "stuck", "misconception", "guardian_required", "revision"}
 
 _RETAKE = {
     "too_blurry": "The page is blurry. Hold it still for a moment.",
@@ -107,12 +108,21 @@ def build_screen(progress: dict, attempts: list, question=None, note: str | None
         state, steps = shown.student_state, _steps(shown)
         if state == "solved":
             screen.update(tone="done", headline="You got it!", detail="Every step leads to the answer.", steps=steps)
+        elif state == "progressing" and shown.validation_reason_code in _NOTHING_YET:
+            screen.update(tone="working", headline="I can't see an answer yet", detail="Write what you know, even a little. Or tap Hint.", steps=steps)
         elif state == "progressing":
             screen.update(tone="good", headline="Looking good", detail="Keep going. Your steps make sense so far.", steps=steps)
+        elif state == "revision":
+            screen.update(tone="help", headline="Let's look at the answer together", detail=shown.hint_text or "", steps=steps)
+        elif state in ("stuck", "misconception") and shown.hint_text and getattr(shown, "hint_level", None) and not shown.counter_question:
+            screen.update(tone="check", headline="Let's work it out together", detail="", hint=shown.hint_text, steps=steps)
         elif state == "guardian_required":
             screen.update(tone="help", headline="Let's get a grown-up",
                           detail="This one needs a person. Ask your parent to sit with you.", steps=steps,
                           hint=shown.hint_text or "")
+        elif shown.validation_reason_code == "non_answer":   # "I don't know": no praise, a small clue
+            screen.update(tone="check", headline="That's okay, let's start together", detail="Not knowing is fine. Here is a small clue.",
+                          hint=shown.hint_text or "", steps=steps)
         else:  # stuck, misconception
             can_ask = bool(shown.counter_question) and shown.explanation_outcome is None
             screen.update(

@@ -443,3 +443,148 @@ async def test_read_refuses_other_files_and_other_families(client: AsyncClient, 
     assert r.status_code == 400 and r.json()["error"] == "UNSUPPORTED_FILE"
     r = await client.post(f"{V1}/homework/read", files={"file": ("w.png", _worksheet_png(), "image/png")})
     assert r.status_code in (401, 403)
+
+
+# ─── No answer key: the AI works one out, and explains it again, simpler each time ───────────────────────────────
+
+async def _keyless_world(client, db):
+    mum = await _parent(db)
+    P, D = H(create_guardian_token(mum.id)), H(create_device_token(mum.id))
+    kid = (await client.post(f"{V1}/children", headers=P, json={"name": "Asha", "grade": "6"})).json()
+    hw = {**HW, "questions": [{"text": "Why do we apply paint on iron articles?"}]}
+    h = (await client.post(f"{V1}/homework", headers=P, json={**hw, "child_id": kid["id"]})).json()
+    start = (await client.post(f"{V1}/kid/children/{kid['id']}/homework/{h['homework_id']}/start", headers=D, json={})).json()
+    st = await db.get(PracticeStation, uuid.UUID(start["station_id"]))
+    q = (await client.get(f"{V1}/children/{kid['id']}/progress", headers=P)).json()["homework"][0]["questions"][0]["question_id"]
+    await client.patch(f"{V1}/children/{kid['id']}", headers=P, json={"answer_after_tries": 1})
+    db.add(_att(st, uuid.UUID(q), "stuck"))
+    st.active_question_id = uuid.UUID(q)
+    await db.commit()
+    return P, kid, st, H(start["access_token"])
+
+
+@pytest.mark.asyncio
+async def test_answer_with_no_key_is_worked_out_by_the_ai_and_explained_simpler_each_time(client: AsyncClient, db: AsyncSession, monkeypatch):
+    from app.config import Settings, get_settings
+    from app.main import app
+
+    P, kid, st, S = await _keyless_world(client, db)
+    app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None, skip_auth=False, openai_api_key="sk-test")
+    calls = []
+
+    async def fake(system, user, key, timeout):
+        calls.append(user)
+        if "ANSWER KEY" in system:
+            return {"keys": [{"index": 1, "answer_domain": "conceptual", "solution_steps": ["Paint blocks air", "Paint blocks water"],
+                              "final_answer": "Paint stops iron touching air and water, so it cannot rust", "common_mistakes": ["It looks nicer"]}]}
+        return {"explanation": f"explained at level {user.split('Level: ')[1].split('.')[0]}"}
+
+    monkeypatch.setattr("app.services.practice_service._call_generate_llm", fake)
+    r = await client.post(f"{V1}/practice-stations/{st.id}/reveal", headers=S)
+    assert r.status_code == 200 and "cannot rust" in r.json()["answer"] and r.json()["steps"] == ["Paint blocks air", "Paint blocks water"]
+
+    said = []
+    for n in range(1, 5):
+        e = await client.post(f"{V1}/practice-stations/{st.id}/explain", headers=S, json={"previous": said})
+        assert e.status_code == 200 and e.json() == {"text": f"explained at level {n}", "level": n}
+        said.append(e.json()["text"])
+    assert "Earlier explanations:\nExplanation 1: explained at level 1" in calls[-1]      # each call carries what was already said
+    assert (await client.post(f"{V1}/practice-stations/{st.id}/explain", headers=S, json={"previous": said})).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_explaining_waits_for_the_answer_and_a_missing_key_is_said_kindly(client: AsyncClient, db: AsyncSession):
+    P, kid, st, S = await _keyless_world(client, db)
+    assert (await client.post(f"{V1}/practice-stations/{st.id}/explain", headers=S, json={"previous": []})).status_code == 403   # answer not shown yet
+    r = await client.post(f"{V1}/practice-stations/{st.id}/reveal", headers=S)          # no AI key in tests: cannot be worked out
+    assert r.status_code == 404 and "couldn't work out" in r.text
+
+
+# ─── Guided help: four rounds, then the answer, marked for revision ──────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_help_leads_in_four_rounds_then_hands_over_the_answer_and_marks_it_for_revision(client: AsyncClient, db: AsyncSession, monkeypatch):
+    from app.config import Settings, get_settings
+    from app.main import app
+
+    P, kid, st, S = await _keyless_world(client, db)
+    # no parent setting allowing answers, and no earlier tries: the hand-over must still show the answer
+    from app.models.child import Child
+    child = await db.get(Child, uuid.UUID(kid["id"]))
+    child.answer_after_tries = None
+    await db.commit()
+    app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None, skip_auth=False, openai_api_key="sk-test")
+    prompts = []
+
+    async def fake(system, user, key, timeout):
+        prompts.append(user)
+        if "ANSWER KEY" in system:
+            return {"keys": [{"index": 1, "answer_domain": "conceptual", "solution_steps": ["Paint blocks air", "Paint blocks water"],
+                              "final_answer": "Paint stops iron touching air and water", "common_mistakes": []}]}
+        return {"understood": "You asked for help, and that is fine.", "teach": "The book says rust needs air and water.", "ask": f"Question for round {len(prompts)}?"}
+
+    monkeypatch.setattr("app.services.practice_service._call_generate_llm", fake)
+    texts = []
+    for rnd in range(1, 5):
+        r = await client.post(f"{V1}/practice-stations/{st.id}/help", headers=S)
+        assert r.status_code == 200, r.text
+        a = r.json()
+        assert a["student_state"] == "stuck" and a["hint_level"] == rnd and "The book says rust needs air and water." in a["hint_text"]
+        texts.append(a["hint_text"])
+    assert "ROUND 1 of 4" in prompts[0] and "ROUND 4 of 4" in prompts[-1] and "(nothing yet; they asked for help)" in prompts[0]
+    assert "WHAT YOU ALREADY SAID (oldest first):\n- " in prompts[-1]                  # later rounds know what was said before
+    assert (await client.post(f"{V1}/practice-stations/{st.id}/reveal", headers=S)).status_code == 403   # still locked while guiding
+
+    fifth = (await client.post(f"{V1}/practice-stations/{st.id}/help", headers=S)).json()
+    assert fifth["student_state"] == "revision" and fifth["hint_level"] == 5 and "answer together" in fifth["hint_text"]
+    r = await client.post(f"{V1}/practice-stations/{st.id}/reveal", headers=S)
+    assert r.status_code == 200 and "touching air and water" in r.json()["answer"]
+    assert (await client.post(f"{V1}/practice-stations/{st.id}/help", headers=S)).status_code == 409   # finished
+    app.dependency_overrides.pop(get_settings, None)
+
+
+def test_only_real_tries_count_towards_the_hand_over():
+    from types import SimpleNamespace as N
+
+    from app.tutor import count_help
+
+    def a(**kw): return N(**{"validation_status": "incomplete", "validation_reason_code": None, "input_type": "image", "latency_ms_breakdown": {},
+                          "student_state": None, "hint_text": None, "hint_level": None, **kw})
+
+    mistake = a(validation_status="conceptual_misconception")
+    carried = a(validation_status="conceptual_misconception", validation_reason_code="no_new_work_since_last_capture")
+    idk = a(validation_reason_code="non_answer", latency_ms_breakdown={"gate_d_ms": 1})
+    idk_again_same_page = a(validation_reason_code="non_answer")          # the same page seen again: not a new try
+    tapped = a(validation_reason_code="asked_for_help", input_type="text")
+    solved = a(validation_status="valid_progress")
+    assert count_help([mistake, carried, idk, idk_again_same_page, tapped]) == 3
+    assert count_help([mistake, solved, mistake, mistake]) == 1             # counting stops at the last real progress
+    assert count_help([]) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_spoken_reply_is_judged_and_a_correct_one_finishes_the_question(client: AsyncClient, db: AsyncSession, monkeypatch):
+    from app.config import Settings, get_settings
+    from app.main import app
+
+    P, kid, st, S = await _keyless_world(client, db)
+    app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None, skip_auth=False, openai_api_key="sk-test")
+    seen = []
+
+    async def fake(system, user, key, timeout):
+        if "ANSWER KEY" in system:
+            return {"keys": [{"index": 1, "answer_domain": "conceptual", "solution_steps": ["Paint blocks air and water"],
+                              "final_answer": "Paint stops air and water reaching the iron", "common_mistakes": []}]}
+        seen.append(user)
+        said = user.split("SAID ALOUD (speech to text, may have small errors): ")[1].split("\n")[0]
+        if "air" in said:
+            return {"understood": "Yes!", "teach": "Paint keeps air and water away, so iron cannot rust.", "ask": "", "verdict": "correct"}
+        return {"understood": "Good try.", "teach": "Think about what rust needs.", "ask": "What two things does iron need to rust?", "verdict": "not_yet"}
+
+    monkeypatch.setattr("app.services.practice_service._call_generate_llm", fake)
+    r1 = (await client.post(f"{V1}/practice-stations/{st.id}/help", headers=S, json={"said": "because it looks nice"})).json()
+    assert r1["student_state"] == "stuck" and "What two things" in r1["hint_text"] and r1["hint_level"] == 1
+    r2 = (await client.post(f"{V1}/practice-stations/{st.id}/help", headers=S, json={"said": "it keeps air and water away"})).json()
+    assert r2["student_state"] == "solved" and "cannot rust" in r2["hint_text"]
+    assert "WHAT YOU ALREADY SAID (oldest first):\n- Good try." in seen[1]            # the second answer was judged knowing the first exchange
+    app.dependency_overrides.pop(get_settings, None)

@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
-  ApiError, getAttempt, getProgress, nextQuestion, skipExplanation, uploadAttempt, type Attempt, type Progress,
+  ApiError, askHelp as requestHelp, getAttempt, getProgress, nextQuestion, skipExplanation, uploadAttempt, type Attempt, type Progress,
 } from "@/lib/api";
 import { frameDiff, IDLE, isGuidance, noteFor, stepViews, toCoach, type Coach, type StepView } from "@/lib/coach";
 
@@ -42,7 +42,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * The live loop: glance at the camera, upload only when the page changed,
  * poll the grader, and turn the result into prompter state.
  */
-export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoElement | null>, cameraReady: boolean) {
+export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoElement | null>, cameraReady: boolean, opts: { stand?: boolean; hold?: boolean } = {}) {
+  const refreshMs = opts.stand ? Infinity : REFRESH_MS;   // on a stand the page sits there for minutes: look again only when it changes or the child says "check"
   // The guidance only changes when a new real answer arrives; looking, notes and the live reading sit beside it.
   const [coach, setCoach] = useState<Coach>(IDLE);
   const [looking, setLooking] = useState(false);
@@ -60,6 +61,11 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
   const changedAt = useRef(0); // when the page first differed from what we last sent
   const lastSentAt = useRef(0);
   const busy = useRef(false);
+  // While Drishti is talking (or a result is on screen being read), the child is listening, not writing: do not look at the page.
+  const hold = useRef(false);
+  const rebase = useRef(false); // when the hold ends, forget how the page looked before it: only a change made AFTER it counts
+  useEffect(() => { hold.current = !!opts.hold; if (opts.hold) rebase.current = true; }, [opts.hold]);
+  const emptyReads = useRef(0); // consecutive looks that read nothing: the page is not readable, so stop re-sending it at every flicker
   const force = useRef(false);
   const canvas = useRef<HTMLCanvasElement | null>(null);
 
@@ -72,6 +78,7 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
     if (a.status === "processing") { setLooking(true); return; }
     setLooking(false);
     const lines = stepViews(a);
+    emptyReads.current = lines.length ? 0 : emptyReads.current + 1;
     if (lines.length) setReading(lines);
     const next = toCoach(a);
     if (isGuidance(next)) {
@@ -139,21 +146,24 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
     const look = async () => {
       const video = videoRef.current;
       const cv = canvas.current;
-      if (!video || !cv || busy.current || document.hidden || !questionIdRef.current) return;
+      if (!video || !cv || busy.current || hold.current || document.hidden || !questionIdRef.current) return;
       if (attemptRef.current?.student_state === "solved" && !force.current) return;
 
       const thumb = thumbnail(video, cv);
       if (!thumb) return;
+      if (rebase.current) { rebase.current = false; lastThumb.current = thumb; prevGlance.current = thumb; changedAt.current = 0; return; }
       // wait until the page is still (a moving hand is not "finished writing"), but never more than MAX_WAIT_MS
       const still = !!prevGlance.current && frameDiff(thumb, prevGlance.current) <= STILL;
       prevGlance.current = thumb;
-      const stale = Date.now() - lastSentAt.current > REFRESH_MS;
-      const changed = !lastThumb.current || frameDiff(thumb, lastThumb.current) > CHANGED;
+      const stale = Date.now() - lastSentAt.current > refreshMs;
+      const needed = CHANGED * 2 ** Math.min(emptyReads.current, 4); // after each empty read, a bigger change is needed to try again
+      const changed = !lastThumb.current || frameDiff(thumb, lastThumb.current) > needed;
       if (changed && !changedAt.current) changedAt.current = Date.now();
       if (!changed) changedAt.current = 0;
       const waited = changedAt.current > 0 && Date.now() - changedAt.current > MAX_WAIT_MS;
       if (!force.current && !stale && !(changed && (still || waited))) return;
 
+      const fresh = force.current || changed;
       busy.current = true;
       try {
         const blob = await jpeg(video, cv);
@@ -164,7 +174,7 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
         lastSentAt.current = Date.now();
         setLooking(true);
         setFrameUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(blob); });
-        await settle(await uploadAttempt(stationId, blob));
+        await settle(await uploadAttempt(stationId, blob, fresh));
         setError(null);
       } catch (e) {
         if (live) { setLooking(false); fail(e); }
@@ -178,7 +188,7 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
       live = false;
       clearInterval(id);
     };
-  }, [cameraReady, stationId, videoRef, apply, fail]);
+  }, [cameraReady, stationId, videoRef, apply, fail, refreshMs]);
 
   /** Student is done thinking about the counter-question and wants the hint. */
   const askHint = useCallback(async () => {
@@ -190,6 +200,15 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
       fail(e);
     }
   }, [apply, fail]);
+
+  /** "Help me": guided help on what is written so far (or on the question, if nothing is). Each ask is one round nearer the answer. */
+  const askHelp = useCallback(async (said?: string) => {
+    try {
+      apply(await requestHelp(stationId, said));
+    } catch (e) {
+      fail(e);
+    }
+  }, [stationId, apply, fail]);
 
   /** Move to the next unsolved question (after solving one, or to skip a hard one). */
   const goNext = useCallback(async () => {
@@ -205,5 +224,5 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
     force.current = true;
   }, []);
 
-  return { coach, looking, note, reading, frameUrl, progress, error, authLost, askHint, checkNow, goNext };
+  return { coach, looking, note, reading, frameUrl, progress, error, authLost, askHint, askHelp, checkNow, goNext };
 }

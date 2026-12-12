@@ -880,6 +880,59 @@ _STATE_FOR_STATUS = {
 _MISTAKE_STATUSES = frozenset({"arithmetic_slip", "conceptual_misconception", "unsupported"})
 
 
+# "I don't know" is not a solution step. Without this check it was graded as unfinished work and the child was told
+# "Looking good, keep going". It is a request for help, so it gets a gentle hint instead.
+# The camera misreads handwriting ("I dont lcnow"), joins lines ("I dont know help me answer in all") and picks up printed words
+# from the page, so the check is by word with a little tolerance, not by an exact phrase.
+_NEGATION = frozenset("dont don't not no cant can't cannot never didnt didn't dunno wont".split())
+_NEEDS_NO = ("know", "understand", "idea", "sure", "remember", "forgot", "get")     # "I know" is an answer; "I dont know" is not
+_ASKS_HELP = ("help", "stuck", "idk", "dunno", "clue", "hint", "confused", "nothing", "skip", "pass", "difficult", "hard")
+_HELPLESS = _NEEDS_NO + _ASKS_HELP
+_FUZZY = ("know", "understand", "idea", "sure", "help", "stuck", "clue", "confused", "forgot", "remember")   # the words a misread is likely to hit
+_FILLER = frozenset("i me my we you dont don't do does did not no cant can't cannot can will wont please pls plz sir miss teacher ok okay "
+                    "and but so the a an is am are it this that of to for in on all answer question some give need want get how what "
+                    "know im ive have has really very just yet now".split())
+_MARK_ONLY = re.compile(r"^\W*(?:\?+|\.+|-+|x+)?\W*$")
+
+
+def _distance(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _near(word: str, targets) -> bool:
+    """The word, or a misreading of it: one letter off for short words, two for longer ones ("lcnow" for "know")."""
+    if word in targets:
+        return True
+    room = 1 if len(word) == 4 else 2 if len(word) >= 5 else 0
+    return room > 0 and any(t in _FUZZY and abs(len(t) - len(word)) <= room and _distance(word, t) <= room for t in targets)
+
+
+def is_non_answer(step_texts: list[str]) -> bool:
+    """True when everything the child wrote is a way of saying "I don't know" or "help me" (or only a mark), so there is nothing to grade."""
+    lines = [t.strip() for t in step_texts if t and t.strip()]
+    if not lines:
+        return False
+    if all(_MARK_ONLY.match(t) for t in lines):
+        return True
+    text = " ".join(lines).lower().replace("\u2019", "'")
+    if re.search(r"\d|[=+*/^]", text):
+        return False                      # numbers or a sum: that is an attempt
+    words = re.findall(r"[a-z']+", text)
+    if not words or len(words) > 12:
+        return False
+    helpless = [w for w in words if _near(w, _HELPLESS)]
+    negated = any(w in _NEGATION for w in words)
+    if not any(_near(w, _ASKS_HELP) or (negated and _near(w, _NEEDS_NO)) for w in helpless):
+        return False                    # no sign of "help"/"I dont know": an ordinary short answer
+    return all(_near(w, _HELPLESS) or w in _FILLER or w in _NEGATION for w in words)
+
+
 def derive_student_state(validation_status: str, help_streak: int) -> str:
     """
     help_streak = consecutive prior attempts on this question that were
@@ -1322,6 +1375,11 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
     image_path = attempt.image_path
     audio_path = attempt.audio_path
     input_type = attempt.input_type
+    # A question with no answer key (a textbook's, or one written by hand) would be graded by guesswork: write one first.
+    if not (question.final_answer or question.expected_solution_graph):
+        from app import answer_keys
+        session_row = await db.get(Session, attempt.session_id)
+        await answer_keys.ensure_key(db, question, session_row.teacher_id if session_row else None, settings.openai_api_key or "")
     question_text = question.text
 
     attempt.status = "processing"
@@ -1549,10 +1607,24 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
         joined = " ".join(s.get("text", "") for s in steps)
         return re.sub(r"[^a-z0-9]+", "", joined.lower())
 
-    if prev_attempt and prev_attempt.recognized_steps and prev_attempt.status == "complete":
-        if _normalize(extraction["steps"]) == _normalize(prev_attempt.recognized_steps):
+    def _same_writing(a: str, b: str) -> bool:
+        # The camera misreads the same handwriting a little differently each time ("I dont know" / "I dont lcnow"), so equal
+        # enough counts: an unchanged page must not be graded, hinted and spoken about again.
+        import difflib
+        return bool(a) and bool(b) and (a == b or difflib.SequenceMatcher(None, a, b).ratio() >= 0.88)
+
+    # A reply to guidance ("I don't know" again, to the follow-up question) looks like unchanged writing but is a NEW try: when the page
+    # really changed (or the child asked to check) and the last result was guidance, it is never carried forward.
+    replying = bool((attempt.latency_ms_breakdown or {}).get("fresh")) and bool(
+        prev_attempt and prev_attempt.hint_text and prev_attempt.student_state in ("stuck", "misconception"))
+    if prev_attempt and prev_attempt.recognized_steps and prev_attempt.status == "complete" and not replying:
+        if _same_writing(_normalize(extraction["steps"]), _normalize(prev_attempt.recognized_steps)):
             attempt.validation_status = prev_attempt.validation_status
-            attempt.validation_reason_code = "no_new_work_since_last_capture"
+            # Keep what the result MEANT when it was "nothing to credit yet" or "I don't know": the screen words those differently
+            # from real progress, and "no new work" would turn them back into "Looking good".
+            keep = prev_attempt.validation_reason_code in {"non_answer", "no_progress_made", "no_relevant_content", "insufficient_explanation",
+                                                            "insufficient_information", "off_topic_content"}
+            attempt.validation_reason_code = prev_attempt.validation_reason_code if keep else "no_new_work_since_last_capture"
             attempt.error_step_index = prev_attempt.error_step_index
             attempt.misconception_code = prev_attempt.misconception_code
             attempt.student_state = prev_attempt.student_state
@@ -1611,7 +1683,9 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
         f"{question.topic or ''} {question.text}",
     )
     t0 = _time.monotonic()
-    validation = await validate_step(
+    non_answer = is_non_answer(step_texts)
+    validation = {"validation_status": "incomplete", "reason_code": "non_answer", "error_step_index": None, "misconception_code": None,
+                  "confidence": 1.0} if non_answer else await validate_step(
         question, extraction["steps"], gate_d_result,
         ollama_base_url=settings.ollama_base_url,
         ollama_model=settings.ollama_brain_model,
@@ -1661,7 +1735,21 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
     attempt.validation_reason_code = validation["reason_code"]
     attempt.error_step_index = validation["error_step_index"]
     attempt.misconception_code = validation["misconception_code"]
-    attempt.student_state = derive_student_state(validation["validation_status"], help_streak)
+    attempt.student_state = "stuck" if non_answer else derive_student_state(validation["validation_status"], help_streak)
+    # Needs guidance (a wrong answer, "I don't know", ...): lead the child to it in rounds, then show the answer and mark it for revision.
+    # A written answer to an explain-it question that is "incomplete" (the usual verdict on a first try at a textbook question) is guided
+    # too: waiting in silence, or praising it, is what left children stranded. Numbers and sums are left to finish writing.
+    written_now = " ".join(x.get("text", "") for x in extraction["steps"]).strip()
+    thin_answer = (validation["validation_status"] == "incomplete" and len(written_now) >= 3
+                   and (question.answer_domain or "other") in ("conceptual", "other", "diagram"))
+    tutored = non_answer or thin_answer or validation["validation_status"] in _MISTAKE_STATUSES
+    if tutored and attempt.student_state == "progressing":
+        attempt.student_state = "stuck"
+    if tutored:
+        from app import tutor
+        round_no = tutor.count_help(list(prior_attempts)) + 1
+        if attempt.student_state == "guardian_required":
+            attempt.student_state = "misconception"
 
     # Once solved, stop the station's auto-capture loop — same effect as
     # the student tapping Pause themselves. Without this, the loop keeps
@@ -1707,8 +1795,19 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
                 attempt.recognized_steps = extraction["steps"]
 
     # ---- Gates G/H: hint (if needed) + leakage guard ----
-    hint_level = select_hint_level(validation["validation_status"], help_streak)
+    hint_level = 1 if non_answer else select_hint_level(validation["validation_status"], help_streak)
     attempt.hint_level = hint_level
+    if tutored:
+        if round_no > tutor.MAX_GUIDED:
+            tutor.hand_over(attempt)
+        else:
+            owner = attempt_session.teacher_id if attempt_session else None
+            earlier = list(dict.fromkeys(a.hint_text for a in prior_attempts if a.hint_text and a.validation_reason_code != tutor.CARRIED))[:3]
+            written = " ".join(x.get("text", "") for x in extraction["steps"])
+            t0 = _time.monotonic()
+            await tutor.respond(db, attempt, question, written, round_no, owner, attempt_session.grade if attempt_session else None,
+                                earlier, settings.openai_api_key or "", still_stuck=non_answer)
+            latency["tutor_ms"] = round((_time.monotonic() - t0) * 1000, 1)
 
     # Productive-struggle step: on the student's FIRST genuine mistake on
     # this question (hint_level==1 only happens on help_streak==0 — see
@@ -1717,7 +1816,9 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
     # mistakes (hint_level 2-4) skip this and go straight to the normal
     # hint ladder below — re-asking a reflection question that didn't
     # resolve things once already reads as repetitive, not supportive.
-    if hint_level == 1 and validation["validation_status"] in ("arithmetic_slip", "conceptual_misconception"):
+    if tutored:
+        pass    # the tutor above already wrote this try's guidance
+    elif hint_level == 1 and validation["validation_status"] in ("arithmetic_slip", "conceptual_misconception"):
         error_step_text = (
             extraction["steps"][attempt.error_step_index].get("text", "")
             if attempt.error_step_index is not None and attempt.error_step_index < len(extraction["steps"])
@@ -1762,7 +1863,7 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
             attempt.hint_text = hint_text
             attempt.hint_level = effective_level
             attempt.hint_hash = hashlib.sha256(hint_text.encode()).hexdigest()[:16]
-    elif hint_level in (2, 3, 4):
+    elif hint_level in (2, 3, 4) or non_answer:
         t0 = _time.monotonic()
         hint_text, effective_level = await generate_safe_hint(
             question, hint_level, validation, grade=grade_num,

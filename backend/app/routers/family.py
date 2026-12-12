@@ -847,8 +847,84 @@ async def station_next(station_id: uuid.UUID, db: DB, p: StationAny):
     return await _progress_view(db, st)
 
 
+class ExplainIn(BaseModel):
+    previous: list[str] = Field(default_factory=list, max_length=6)
+
+
+@router.post("/practice-stations/{station_id}/explain")
+async def station_explain(station_id: uuid.UUID, body: ExplainIn, db: DB, p: StationAny, settings: Settings = Depends(get_settings)):
+    """
+    "I don't understand": the answer explained again, simpler each time (up to 4 times). Only for a question whose answer has
+    already been shown, so the guardian's rule about when answers appear still holds.
+    """
+    from app import answer_keys
+
+    st = await db.get(PracticeStation, station_id)
+    q = await db.get(PracticeQuestion, st.active_question_id) if st and st.active_question_id else None
+    if q is None:
+        raise ACIError("NO_QUESTION", "There is no question open", 404)
+    shown = (await db.execute(select(func.count()).select_from(PracticeAttempt).where(
+        PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id, PracticeAttempt.student_state == "revealed"))).scalar_one()
+    if not shown:
+        raise ACIError("ANSWER_LOCKED", "Look at the answer first, then I can explain it.", 403)
+    previous = [t.strip()[:700] for t in body.previous if t.strip()]
+    if len(previous) >= answer_keys.MAX_EXPLANATIONS:
+        raise ACIError("ENOUGH", "Still tricky? Ask your parent or teacher to sit with you on this one.", 409)
+    child = await db.get(Child, st.child_id) if st.child_id else None
+    text = await answer_keys.explain(q, child.grade if child else None, previous, settings.openai_api_key or "")
+    if not text:
+        raise ACIError("EXPLAIN_FAILED", "I couldn't explain it just now. Try once more.", 502)
+    return {"text": text, "level": len(previous) + 1}
+
+
+class HelpIn(BaseModel):
+    said: str | None = Field(default=None, max_length=600)   # the child's spoken reply, when they answered aloud
+
+
+@router.post("/practice-stations/{station_id}/help")
+async def station_help(station_id: uuid.UUID, db: DB, p: StationAny, body: HelpIn | None = None, settings: Settings = Depends(get_settings)):
+    """
+    "Help me" (a tap or a spoken word): guided help for the open question, built on whatever the child last wrote, one round nearer the
+    answer each time. The fifth time that help is needed the answer is handed over and the question is marked for revision.
+    """
+    from app import tutor
+    from app.schemas.practice import PracticeAttemptResponse
+
+    st = await db.get(PracticeStation, station_id)
+    q = await db.get(PracticeQuestion, st.active_question_id) if st and st.active_question_id else None
+    if q is None:
+        raise ACIError("NO_QUESTION", "There is no question open", 404)
+    prior = list((await db.execute(select(PracticeAttempt).where(
+        PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id).order_by(PracticeAttempt.attempt_no.desc()))).scalars())
+    if any(a.student_state in ("solved", "revealed") for a in prior):
+        raise ACIError("ALREADY_DONE", "This one is already finished.", 409)
+    sess = await db.get(Session, q.session_id)
+    child = await db.get(Child, st.child_id) if st.child_id else None
+    last = next((a for a in prior if a.recognized_steps), None)
+    a = PracticeAttempt(question_id=q.id, session_id=st.session_id, station_id=st.id, attempt_no=(prior[0].attempt_no if prior else 0) + 1,
+                        status="complete", input_type="text", validation_status="incomplete", validation_reason_code="asked_for_help",
+                        student_state="stuck", recognized_steps=last.recognized_steps if last else None)
+    said = (body.said or "").strip() if body else ""
+    round_no = tutor.count_help(prior) + 1
+    if round_no > tutor.MAX_GUIDED and not said:
+        tutor.hand_over(a)
+    else:
+        written = said or " ".join(x.get("text", "") for x in (a.recognized_steps or []))
+        if said:
+            a.validation_reason_code = "spoken_reply"
+            a.recognized_steps = [{"text": said, "bbox": None, "confidence": 1.0}]
+        await tutor.respond(db, a, q, written, round_no, sess.teacher_id if sess else None, (child.grade if child else None) or (sess.grade if sess else None),
+                            list(dict.fromkeys(x.hint_text for x in prior if x.hint_text and x.validation_reason_code != tutor.CARRIED))[:3], settings.openai_api_key or "", still_stuck=not said, spoken=bool(said))
+        if a.student_state == "stuck" and said and round_no > tutor.MAX_GUIDED:
+            tutor.hand_over(a)       # the fifth try, and still not there
+    db.add(a)
+    await db.commit()
+    await db.refresh(a)
+    return PracticeAttemptResponse.from_orm(a, q.text)
+
+
 @router.post("/practice-stations/{station_id}/reveal")
-async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny):
+async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny, settings: Settings = Depends(get_settings)):
     """
     Show the worked answer, only when the guardian allowed it for this child and the child has made enough honest
     tries. It is recorded (and counts as finishing the question) so the guardian's report says the answer was shown.
@@ -859,20 +935,29 @@ async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny):
     q = await db.get(PracticeQuestion, st.active_question_id) if st.active_question_id else None
     if q is None:
         raise ACIError("NO_QUESTION", "There is no question open", 404)
-    if not after:
+    # After four guided rounds the tutor hands the answer over (student_state "revision"), whatever the guardian's setting: that is
+    # the point of guiding first. The question is then marked for revision, which the guardian sees.
+    handed_over = (await db.execute(select(func.count()).select_from(PracticeAttempt).where(
+        PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id,
+        PracticeAttempt.student_state == "revision"))).scalar_one()
+    if not after and not handed_over:
         raise ACIError("ANSWER_LOCKED", "The answers stay hidden for this one. Try a hint, or skip for now.", 403)
     already = (await db.execute(select(func.count()).select_from(PracticeAttempt).where(
         PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id,
         PracticeAttempt.student_state == "revealed"))).scalar_one()
-    if not already:
+    if not already and not handed_over:
         tries = await _tries(db, st.id, q.id)
         if tries < after:
             raise ACIError("ANSWER_LOCKED", f"Give it {after - tries} more {'tries' if after - tries > 1 else 'try'} first. You can do it!", 403)
         if q.id in (await _solved(db, [st.id])).get(st.id, set()):
             raise ACIError("ALREADY_SOLVED", "You already solved this one!", 409)
+    if not (q.final_answer or {}).get("text"):   # no key yet: the AI works out the best answer, from the textbook where there is one
+        from app import answer_keys
+        owner = (await db.get(Session, q.session_id)).teacher_id
+        await answer_keys.ensure_key(db, q, owner, settings.openai_api_key or "")
     text = (q.final_answer or {}).get("text")
     if not text:
-        raise ACIError("NO_ANSWER_KEY", "This homework doesn't come with an answer key.", 404)
+        raise ACIError("NO_ANSWER_KEY", "I couldn't work out the answer to this one. Ask your parent or teacher.", 404)
     if not already:
         n = (await db.execute(select(func.count()).select_from(PracticeAttempt).where(
             PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id))).scalar_one()

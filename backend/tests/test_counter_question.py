@@ -133,93 +133,129 @@ async def _make_attempt(db: AsyncSession, attempt_no: int = 1):
     return attempt, station, question
 
 
-@pytest.mark.asyncio
-async def test_first_mistake_sets_counter_question_not_hint_text(db: AsyncSession):
-    attempt, station, question = await _make_attempt(db, attempt_no=1)
+# The "productive struggle" counter-question (ask the child to explain, then wait) was replaced by guided help (app/tutor.py):
+# every try that needs help is answered at once, in rounds, and the fifth hands the answer over. These tests cover that flow.
 
-    with patch.object(practice_engine, "extract_steps", new=AsyncMock(return_value={
-             "steps": [{"text": "47+58=103", "bbox": None, "confidence": 0.95}],
-             "overall_confidence": 0.95, "empty_reason": "none", "diagram_context": None,
-         })), \
-         patch.object(practice_service, "validate_step", new=AsyncMock(return_value={
-             "validation_status": "arithmetic_slip", "error_step_index": 0, "misconception_code": None,
-             "reason_code": "wrong_sum", "confidence": 0.9, "source": "cloud", "column_hint": None,
-         })), \
-         patch.object(practice_service, "generate_counter_question", new=AsyncMock(return_value={
-             "counter_question": "How did you add the ones digits?", "source": "cloud",
-         })), \
-         patch.object(practice_service, "check_hint_leakage", new=AsyncMock(return_value=False)):
-        result = await practice_service.process_attempt(attempt.id, db)
-
-    assert result.hint_level == 1
-    assert result.counter_question == "How did you add the ones digits?"
-    assert result.hint_text is None
-    assert result.explanation_outcome is None
+_WRONG = {"validation_status": "arithmetic_slip", "error_step_index": 0, "misconception_code": None,
+          "reason_code": "wrong_sum", "confidence": 0.9, "source": "cloud", "column_hint": None}
+_STEPS = {"steps": [{"text": "47+58=103", "bbox": None, "confidence": 0.95}], "overall_confidence": 0.95, "empty_reason": "none", "diagram_context": None}
 
 
-@pytest.mark.asyncio
-async def test_second_mistake_skips_counter_question_goes_straight_to_hint(db: AsyncSession):
-    # A prior arithmetic_slip attempt on the same question -> help_streak=1
-    # -> hint_level=2 -> normal hint path, no counter-question at all.
-    # NOTE: the test DB is session-scoped (conftest.py's setup_database),
-    # accumulating committed rows across every test in the run — an
-    # unscoped `select(PracticeAttempt)` would grab some earlier test's
-    # leftover row, not necessarily this one. Use the object _make_attempt
-    # already handed back instead of re-querying for it blind.
-    prior, station, question = await _make_attempt(db, attempt_no=1)
-    prior.status = "complete"
-    prior.validation_status = "arithmetic_slip"
-    await db.commit()
-
-    image_bytes = _valid_test_image_bytes()
+async def _next_attempt(db, prior, n):
     attempt_id = uuid.uuid4()
-    image_path = await storage_service.save_practice_attempt_image(prior.session_id, str(attempt_id), image_bytes)
-    attempt2 = PracticeAttempt(
-        id=attempt_id, question_id=question.id, session_id=prior.session_id, station_id=station.id,
-        attempt_no=2, input_type="image", image_path=image_path, status="processing",
-    )
-    db.add(attempt2)
+    path = await storage_service.save_practice_attempt_image(prior.session_id, str(attempt_id), _valid_test_image_bytes())
+    a = PracticeAttempt(id=attempt_id, question_id=prior.question_id, session_id=prior.session_id, station_id=prior.station_id,
+                        attempt_no=n, input_type="image", image_path=path, status="processing")
+    db.add(a)
     await db.commit()
+    return a
 
-    with patch.object(practice_engine, "extract_steps", new=AsyncMock(return_value={
-             "steps": [{"text": "47+58=103", "bbox": None, "confidence": 0.95}],
-             "overall_confidence": 0.95, "empty_reason": "none", "diagram_context": None,
-         })), \
-         patch.object(practice_service, "validate_step", new=AsyncMock(return_value={
-             "validation_status": "arithmetic_slip", "error_step_index": 0, "misconception_code": None,
-             "reason_code": "wrong_sum", "confidence": 0.9, "source": "cloud", "column_hint": None,
-         })), \
-         patch.object(practice_service, "generate_counter_question", new=AsyncMock(
-             side_effect=AssertionError("counter-question should not be generated on a repeated mistake"),
-         )), \
-         patch.object(practice_service, "generate_hint", new=AsyncMock(return_value={"hint_text": "a real L2 hint", "source": "cloud"})), \
-         patch.object(practice_service, "check_hint_leakage", new=AsyncMock(return_value=False)):
-        result = await practice_service.process_attempt(attempt2.id, db)
 
-    assert result.hint_level == 2
-    assert result.hint_text == "a real L2 hint"
-    assert result.counter_question is None
+async def _run(db, attempt_id, rounds):
+    from app import tutor
+
+    async def fake(db_, attempt, question, written, round_no, *a, **k):
+        rounds.append((round_no, written))
+        attempt.hint_level = round_no
+        attempt.hint_text = f"guidance for round {round_no}"
+
+    with patch.object(practice_engine, "extract_steps", new=AsyncMock(return_value=_STEPS)), \
+         patch.object(practice_service, "validate_step", new=AsyncMock(return_value=_WRONG)), \
+         patch.object(tutor, "respond", new=fake):
+        return await practice_service.process_attempt(attempt_id, db)
 
 
 @pytest.mark.asyncio
-async def test_counter_question_failure_falls_back_to_immediate_hint(db: AsyncSession):
+async def test_first_mistake_is_guided_at_once_with_no_waiting_question(db: AsyncSession):
     attempt, station, question = await _make_attempt(db, attempt_no=1)
+    rounds = []
+    result = await _run(db, attempt.id, rounds)
+    assert rounds == [(1, "47+58=103")]                       # the tutor sees what the child wrote
+    assert result.hint_level == 1 and result.hint_text == "guidance for round 1"
+    assert result.counter_question is None and result.explanation_outcome is None
+    assert result.student_state == "stuck"      # an arithmetic slip
 
-    with patch.object(practice_engine, "extract_steps", new=AsyncMock(return_value={
-             "steps": [{"text": "47+58=103", "bbox": None, "confidence": 0.95}],
-             "overall_confidence": 0.95, "empty_reason": "none", "diagram_context": None,
-         })), \
-         patch.object(practice_service, "validate_step", new=AsyncMock(return_value={
-             "validation_status": "arithmetic_slip", "error_step_index": 0, "misconception_code": None,
-             "reason_code": "wrong_sum", "confidence": 0.9, "source": "cloud", "column_hint": None,
-         })), \
-         patch.object(practice_service, "generate_counter_question", new=AsyncMock(return_value={
-             "counter_question": "", "source": "none",  # generation failed
-         })), \
-         patch.object(practice_service, "generate_hint", new=AsyncMock(return_value={"hint_text": "fallback hint", "source": "cloud"})), \
-         patch.object(practice_service, "check_hint_leakage", new=AsyncMock(return_value=False)):
+
+@pytest.mark.asyncio
+async def test_each_further_mistake_is_the_next_round(db: AsyncSession):
+    prior, station, question = await _make_attempt(db, attempt_no=1)
+    prior.status, prior.validation_status = "complete", "arithmetic_slip"
+    prior.latency_ms_breakdown = {"gate_d_ms": 1}
+    await db.commit()
+    rounds = []
+    result = await _run(db, (await _next_attempt(db, prior, 2)).id, rounds)
+    assert [r for r, _ in rounds] == [2] and result.hint_level == 2 and result.hint_text == "guidance for round 2"
+
+
+@pytest.mark.asyncio
+async def test_the_fifth_try_that_needs_help_hands_over_the_answer_for_revision(db: AsyncSession):
+    first, station, question = await _make_attempt(db, attempt_no=1)
+    rows, last = [first], first
+    for n in range(2, 5):
+        last = await _next_attempt(db, first, n)
+        rows.append(last)
+    for r in rows:
+        r.status, r.validation_status, r.latency_ms_breakdown = "complete", "arithmetic_slip", {"gate_d_ms": 1}
+    await db.commit()
+    rounds = []
+    fifth = await _run(db, (await _next_attempt(db, first, 5)).id, rounds)
+    assert rounds == [] and fifth.student_state == "revision" and fifth.hint_level == 5      # no more guiding: the answer comes next
+    assert fifth.post_hint_outcome == "answer_shown_for_revision"
+
+
+@pytest.mark.asyncio
+async def test_saying_i_dont_know_again_to_the_follow_up_is_a_new_round_that_knows_it(db: AsyncSession):
+    """The same words again, after guidance, on a page that changed: the next round, told the child is still stuck."""
+    from app import tutor
+
+    first, station, question = await _make_attempt(db, attempt_no=1)
+    first.status, first.validation_status, first.validation_reason_code = "complete", "incomplete", "non_answer"
+    first.recognized_steps, first.student_state, first.hint_level, first.hint_text = [{"text": "I dont know"}], "stuck", 1, "round one guidance"
+    first.latency_ms_breakdown = {"gate_d_ms": 1}
+    await db.commit()
+    seen = []
+
+    async def fake(db_, attempt, question, written, round_no, parent_id, grade, earlier, api_key, still_stuck=False):
+        seen.append((round_no, written, earlier, still_stuck))
+        attempt.hint_level, attempt.hint_text = round_no, f"guidance for round {round_no}"
+
+    said = {"steps": [{"text": "I dont know", "bbox": None, "confidence": 0.9}], "overall_confidence": 0.9, "empty_reason": "none", "diagram_context": None}
+    for fresh, expect_round in ((False, None), (True, 2)):
+        a = await _next_attempt(db, first, 2 if not fresh else 3)
+        a.latency_ms_breakdown = {"fresh": fresh}
+        await db.commit()
+        with patch.object(practice_engine, "extract_steps", new=AsyncMock(return_value=said)), patch.object(tutor, "respond", new=fake):
+            result = await practice_service.process_attempt(a.id, db)
+        if not fresh:
+            assert result.validation_reason_code == "non_answer" and result.hint_text == "round one guidance" and not seen   # an unchanged page: carried forward
+    assert seen == [(2, "I dont know", ["round one guidance"], True)] and result.hint_level == 2 and result.student_state == "stuck"
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_written_answer_to_an_explain_question_is_guided_not_left_alone(db: AsyncSession):
+    attempt, station, question = await _make_attempt(db, attempt_no=1)
+    question.answer_domain = "conceptual"
+    await db.commit()
+    rounds = []
+    from app import tutor
+
+    async def fake(db_, attempt_, q, written, round_no, *a, **k):
+        rounds.append((round_no, written))
+        attempt_.hint_level, attempt_.hint_text = round_no, "guidance"
+
+    thin = {"validation_status": "incomplete", "error_step_index": None, "misconception_code": None, "reason_code": "insufficient_explanation",
+            "confidence": 0.8, "source": "cloud", "column_hint": None}
+    steps = {"steps": [{"text": "Fractions", "bbox": None, "confidence": 0.9}, {"text": "To ensure", "bbox": None, "confidence": 0.9}],
+             "overall_confidence": 0.9, "empty_reason": "none", "diagram_context": None}
+    with patch.object(practice_engine, "extract_steps", new=AsyncMock(return_value=steps)), \
+         patch.object(practice_service, "validate_step", new=AsyncMock(return_value=thin)), patch.object(tutor, "respond", new=fake):
         result = await practice_service.process_attempt(attempt.id, db)
-
-    assert result.counter_question is None
-    assert result.hint_text == "fallback hint"
-    assert result.hint_level == 1
+    assert rounds == [(1, "Fractions To ensure")] and result.student_state == "stuck" and result.hint_text == "guidance"
+    question.answer_domain = "numeric"      # a sum still being written is left alone
+    await db.commit()
+    nxt = await _next_attempt(db, attempt, 2)
+    steps["steps"] = [{"text": "47 + 58", "bbox": None, "confidence": 0.9}]
+    with patch.object(practice_engine, "extract_steps", new=AsyncMock(return_value=steps)), \
+         patch.object(practice_service, "validate_step", new=AsyncMock(return_value=thin)), patch.object(tutor, "respond", new=fake):
+        again = await practice_service.process_attempt(nxt.id, db)
+    assert len(rounds) == 1 and again.student_state == "progressing"

@@ -33,10 +33,13 @@ export function useSpeech(opts: { childId?: string } = {}) {
     window.speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text.replace(/\p{Extended_Pictographic}/gu, "").replace(/\s+/g, " ").trim());
     const voices = window.speechSynthesis.getVoices();
-    u.voice = voices.find((v) => /en[-_](IN|GB|US)/i.test(v.lang) && /female|samantha|google|zira|veena|serena/i.test(v.name))
-      ?? voices.find((v) => /^en/i.test(v.lang)) ?? null;
-    u.pitch = 1.25;
-    u.rate = 1;
+    // The most natural English voice the device has: neural/enhanced ones first, then Google's, then any English one.
+    const en = voices.filter((v) => /^en[-_]/i.test(v.lang));
+    u.voice = en.find((v) => /natural|neural|premium|enhanced/i.test(v.name) && /IN|GB|US/i.test(v.lang))
+      ?? en.find((v) => /google (uk|us|india)|veena|rishi|samantha|serena|karen|zira/i.test(v.name))
+      ?? en.find((v) => /en[-_]IN/i.test(v.lang)) ?? en[0] ?? null;
+    u.pitch = 1.05;
+    u.rate = 0.88;   // a teacher's dictation pace, not a screen reader's
     u.onstart = () => setSpeaking(true);
     u.onend = u.onerror = () => setSpeaking(false);
     setSpeaking(true); setPending(false);
@@ -56,7 +59,7 @@ export function useSpeech(opts: { childId?: string } = {}) {
   }, [speakWithDevice]);
 
   /** Say a line: a recorded line's id ("wake") or any text. Text matching a recording plays the recording. */
-  const speak = useCallback((idOrText: string, mood = "happy") => {
+  const speak = useCallback((idOrText: string, mood: string = "happy") => {
     if (!enabled) return;
     stop();
     setPending(true);

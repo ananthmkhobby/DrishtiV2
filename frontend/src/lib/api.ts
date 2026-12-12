@@ -116,6 +116,8 @@ export interface Attempt {
   recognized_steps: Step[] | null;
   error_step_index: number | null;
   student_state: string | null;
+  validation_reason_code?: string | null;
+  hint_level?: number | null;
   counter_question: string | null;
   explanation_outcome: string | null;
   hint_text: string | null;
@@ -184,9 +186,11 @@ export const getProgress = (stationId: string) => request<Progress>("station", `
 export const nextQuestion = (stationId: string) =>
   request<Progress>("station", `/practice-stations/${stationId}/next`, { method: "POST" });
 
-export function uploadAttempt(stationId: string, jpeg: Blob): Promise<Attempt> {
+/** `fresh`: the page changed or the child asked to check, so this is a new reply, even if the words match the last one ("I don't know" again). */
+export function uploadAttempt(stationId: string, jpeg: Blob, fresh = false): Promise<Attempt> {
   const form = new FormData();
   form.append("image", jpeg, "page.jpg");
+  form.append("fresh", fresh ? "1" : "0");
   return request<Attempt>("station", `/practice-stations/${stationId}/attempts`, { method: "POST", body: form });
 }
 
@@ -281,6 +285,11 @@ export function readHomeworkPhoto(file: File) {
   return request<{ text: string; scan: PageScan }>("guardian", "/homework/read", { method: "POST", body: f });
 }
 
+/** "Help me", or the child's spoken reply to the last question (`said`): the tutor answers what they said. */
+export const askHelp = (stationId: string, said?: string) =>
+  request<Attempt>("station", `/practice-stations/${stationId}/help`, json({ said: said ?? null }));
+export const explainAnswer = (stationId: string, previous: string[]) =>
+  request<{ text: string; level: number }>("station", `/practice-stations/${stationId}/explain`, json({ previous }));
 export const revealAnswer = (stationId: string) =>
   request<{ answer: string; steps: string[] }>("station", `/practice-stations/${stationId}/reveal`, { method: "POST" });
 

@@ -190,7 +190,8 @@ async def decide_sender(db, phone: str) -> tuple[bool, str]:
         await db.commit()
     names = ", ".join(c for c in (await db.execute(select(Child.name).where(Child.parent_id == parent.id))).scalars())
     return True, (f"Hi {parent.name}! You're all set. Drishti is ready for {names}." if first
-                  else f"Hi {parent.name}! Drishti is already set up for {names}.")
+                  else f"Hi {parent.name}! Drishti is already set up for {names}. To add homework, forward the school's note, or send a line like "
+                       f"\"Maths: chapter 5 fractions\" or \"Science: exercise 3 A, questions 1 to 5\".")
 
 
 async def verify_sender(db, settings: Settings, phone: str) -> bool:
