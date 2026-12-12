@@ -1,33 +1,76 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getStationId, getToken, revealAnswer, setStation } from "@/lib/api";
 import { useCamera } from "@/hooks/useCamera";
 import { useLiveCoach } from "@/hooks/useLiveCoach";
 import { Prompter } from "@/components/Prompter";
 import type { StepView } from "@/lib/coach";
+import { useSpeech } from "@/hooks/useVoice";
+import { useWakeLock } from "@/hooks/useWakeLock";
+import { useCommandListener } from "@/hooks/useCommandListener";
+import { StandBar, StandSetup } from "@/components/StandControls";
+import { speakable } from "@/lib/speakable";
+import type { StandCommand } from "@/lib/standCommands";
 
 export default function LearnPage() {
   const router = useRouter();
   const [stationId, setStationId] = useState<string | null>(null);
+  const [stand, setStand] = useState(false);
 
   useEffect(() => {
     const token = getToken("station");
     const id = getStationId();
     if (!token || !id) router.replace("/");
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage is only readable after mount
-    else setStationId(id);
+    else {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage and the address are only readable after mount
+      setStationId(id);
+      setStand(new URLSearchParams(window.location.search).get("stand") === "1");
+    }
   }, [router]);
 
   if (!stationId) return null;
-  return <Learn stationId={stationId} onExit={() => { setStation(null, null); router.replace("/"); }} />;
+  return <Learn stationId={stationId} stand={stand} onExit={() => { setStation(null, null); router.replace("/"); }} />;
 }
 
-function Learn({ stationId, onExit }: { stationId: string; onExit: () => void }) {
-  const { videoRef, state, retry, startSample } = useCamera();
+/** `stand`: a phone propped up with the front camera on the student and the desk: the phone talks, listens for short commands, and keeps the screen on. */
+function Learn({ stationId, stand, onExit }: { stationId: string; stand: boolean; onExit: () => void }) {
+  const { videoRef, state, retry, startSample } = useCamera(stand ? "user" : "environment");
+  const [started, setStarted] = useState(!stand); // a stand starts after the student presses Start (sound and mic need a tap first)
+  const [paused, setPaused] = useState(false);
   // A concept opens on its lesson (until the first question is solved); null = not known yet. No looking while it's open.
   const [lessonOpen, setLessonOpen] = useState<boolean | null>(null);
-  const { coach, looking, note, reading, frameUrl, progress, error, authLost, askHint, checkNow, goNext } = useLiveCoach(stationId, videoRef, state === "ready" && lessonOpen === false);
+  const { coach, looking, note, reading, frameUrl, progress, error, authLost, askHint, checkNow, goNext } = useLiveCoach(stationId, videoRef, state === "ready" && lessonOpen === false && started);
+  const voice = useSpeech();
+  const wake = useWakeLock(stand && started);
+  const lastSpoken = useRef("");
+  const say = useCallback((text: string) => { lastSpoken.current = text; voice.speak(speakable(text)); }, [voice]);
+  const questionLine = progress?.question_text ? `Question ${Math.max(progress.position, 1)} of ${progress.total}. ${progress.question_text}` : "";
+
+  // The phone reads each new question aloud, then what the coach finds in the student's work.
+  const spokenQ = useRef<string | null>(null);
+  useEffect(() => {
+    if (!stand || !started || lessonOpen !== false || !progress?.question_id || spokenQ.current === progress.question_id) return;
+    spokenQ.current = progress.question_id;
+    say(questionLine);
+  }, [stand, started, lessonOpen, progress?.question_id, questionLine, say]);
+  const spokenCoach = useRef("");
+  useEffect(() => {
+    if (!stand || !started || !["good", "check", "done", "help", "retake"].includes(coach.tone)) return;
+    const line = [coach.headline, coach.detail, coach.question && `Think about this. ${coach.question}`, coach.hint && `Here is a hint. ${coach.hint}`].filter(Boolean).join(" ");
+    if (line === spokenCoach.current) return;
+    spokenCoach.current = line;
+    voice.speak(speakable(line));
+  }, [stand, started, coach, voice]);
+
+  const onCommand = useCallback((c: StandCommand) => {
+    if (c === "hint") { if (coach.canAskHint) void askHint(); else voice.speak("Write a little more first, then I'll look."); }
+    else if (c === "check") { checkNow(); voice.speak("Okay, looking."); }
+    else if (c === "next") { void goNext(); }
+    else if (c === "repeat") { say(questionLine || lastSpoken.current); }
+    else if (c === "stop") onExit();
+  }, [coach.canAskHint, askHint, checkNow, goNext, say, questionLine, onExit, voice]);
+  const listener = useCommandListener(stand && started && lessonOpen === false, paused || voice.speaking || voice.pending, onCommand);
   const lesson = progress?.kind === "concept" ? progress.lesson : null;
 
   useEffect(() => {
@@ -52,9 +95,9 @@ function Learn({ stationId, onExit }: { stationId: string; onExit: () => void })
 
   const last = !!progress && progress.solved >= progress.total - 1;
   return (
-    <main className="flex h-full flex-col gap-4 p-4 landscape:flex-row">
+    <main className={`flex h-full flex-col gap-4 p-4 ${stand ? "overflow-y-auto" : "landscape:flex-row"}`}>
       {lesson && lessonOpen && <Lesson title={progress?.homework_title ?? null} text={lesson} onReady={() => setLessonOpen(false)} onExit={onExit} />}
-      <div className="flex min-h-0 flex-[3] flex-col gap-3">
+      <div className={`flex flex-col gap-3 ${stand ? "shrink-0" : "min-h-0 flex-[3]"}`}>
         <div className="rounded-3xl bg-card p-5 ring-1 ring-line">
           <div className="flex items-center justify-between text-sm font-semibold tracking-wide text-muted uppercase">
             <span className="truncate">{progress?.homework_title ?? "Homework"}</span>
@@ -65,10 +108,10 @@ function Learn({ stationId, onExit }: { stationId: string; onExit: () => void })
               <div className="h-full rounded-full bg-good transition-all" style={{ width: `${(progress.solved / progress.total) * 100}%` }} />
             </div>
           )}
-          <p className="mt-3 text-2xl leading-snug font-semibold">{progress?.question_text ?? "Getting your question…"}</p>
+          <p className={`mt-3 leading-snug font-semibold ${stand ? "text-3xl" : "text-2xl"}`}>{progress?.question_text ?? "Getting your question…"}</p>
         </div>
-        <div className="relative min-h-0 flex-1 overflow-hidden rounded-3xl bg-ink">
-          <video ref={videoRef} playsInline muted className="h-full w-full object-contain" />
+        <div className={`relative overflow-hidden rounded-3xl bg-ink ${stand ? "aspect-[4/3] w-full shrink-0" : "min-h-0 flex-1"}`}>
+          <video ref={videoRef} playsInline muted className={`h-full w-full ${stand ? "object-cover" : "object-contain"}`} />
           {looking && <span className="absolute top-3 left-3 flex items-center gap-2 rounded-full bg-ink/70 px-3 py-1 text-sm text-white"><span className="h-2 w-2 animate-pulse rounded-full bg-white" aria-hidden />Reading…</span>}
           {frameUrl && (
             // eslint-disable-next-line @next/next/no-img-element -- a local blob of the frame just sent
@@ -79,11 +122,17 @@ function Learn({ stationId, onExit }: { stationId: string; onExit: () => void })
           )}
           {state !== "ready" && <CameraProblem state={state} onRetry={retry} onSample={startSample} />}
         </div>
+        {stand && started && (
+          <StandBar listening={listener.listening} heard={listener.heard} micError={listener.error} paused={paused} onPause={() => setPaused((p) => !p)} onCommand={onCommand} />
+        )}
       </div>
 
       {showRead && <ReadPanel steps={reading} frameUrl={frameUrl} looking={looking} onClose={() => setShowRead(false)} />}
-      <div className="flex min-h-0 flex-[2] flex-col gap-3">
-        {shown ? (
+      <div className={`flex flex-col gap-3 ${stand ? "min-h-[45vh] shrink-0" : "min-h-0 flex-[2]"}`}>
+        {stand && !started ? (
+          <StandSetup onStart={() => { setStarted(true); voice.speak("Ready. I will read the first question."); }} onExit={onExit}
+            health={{ camera: state === "ready", mic: !listener.supported ? "unsupported" : listener.error === "denied" ? "denied" : "ok", wake: wake.supported ? (wake.active ? "on" : "off") : "unsupported" }} />
+        ) : shown ? (
           <AnswerCard shown={shown} onNext={next} last={last} />
         ) : (
           <Prompter coach={coach} looking={looking} note={note} onHint={askHint} onCheck={checkNow} onNext={goNext} lastQuestion={last} />

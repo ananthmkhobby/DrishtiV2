@@ -94,6 +94,100 @@ def find_exercise(book: Textbook, task: Task) -> Found | None:
     return None
 
 
+# ─── A chapter or a topic, not a named exercise ───────────────────────────────
+
+CHAPTER_QUESTIONS = 8    # how many of a chapter's questions one homework takes
+MAX_CHAPTER_PAGES = 15   # a chapter with no visible end stops here
+_CHAPTER_HEAD = re.compile(r"^\s*(?:chapter|unit|lesson)\s*[-:.]?\s*(\d{1,2})\b", re.IGNORECASE | re.MULTILINE)
+_SECTION = re.compile(r"\b(?:exercise\s*[-:.]?\s*\d|let\s+us\s+enhance|review\s+questions|end[\s-]+of[\s-]+chapter|questions?\s*:|test\s+yourself|practice\s+questions)", re.IGNORECASE)
+_ASKING = re.compile(r"^(?:find|solve|write|what|why|how|name|explain|define|list|calculate|simplify|add|subtract|multiply|divide|compare|"
+                     r"describe|give|state|draw|complete|fill|match|identify|convert|express|arrange|round|order|put|choose|circle|underline|label|use|show|make|tell|rewrite|form|count|measure|mark|tick|predict|observe|collect|check|think|discuss|prove|verify|evaluate|determine|differentiate|integrate|factorise|expand|which|who|where|when|is|are|do|does|can)\b|\?$",
+                     re.IGNORECASE)
+_STOP = {"read", "learn", "solve", "chapter", "unit", "lesson", "the", "and", "from", "page", "pages", "revise", "revision", "write", "complete",
+         "exercise", "question", "questions", "prepare", "study", "homework", "your", "this", "that", "with", "about", "also", "number", "topic"}
+
+
+@dataclass
+class ChapterFound:
+    book: Textbook
+    first: int                     # 1-based first and last page of the chapter
+    last: int
+    chapter: str | None
+    questions: list[tuple[int, str]] = field(default_factory=list)
+
+
+def _top(text: str) -> str:
+    return text[:300]
+
+
+def _topic_words(t: Task) -> list[str]:
+    words = re.findall(r"[A-Za-z]{4,}", t.text.lower())
+    return [w for w in dict.fromkeys(words) if w not in _STOP and w != t.subject.lower()]
+
+
+def _spread(items: list, n: int) -> list:
+    """n items spread evenly across the list, in order."""
+    if len(items) <= n:
+        return items
+    return [items[round(i * (len(items) - 1) / (n - 1))] for i in range(n)] if n > 1 else items[:1]
+
+
+def _span(book: Textbook, task: Task) -> tuple[int, int, str | None] | None:
+    """(first page index, last page index, chapter number) for this task, 0-based; None when the book has no such chapter or topic."""
+    pages = book.pages_text or []
+    if not any(p.strip() for p in pages):
+        return None
+    start = chapter = None
+    if task.chapter:
+        want = re.compile(rf"^\s*(?:chapter|unit|lesson)\s*[-:.]?\s*{int(task.chapter)}\b", re.IGNORECASE | re.MULTILINE)
+        start = next((i for i, t in enumerate(pages) if want.search(_top(t))), None)
+        chapter = task.chapter
+    if start is None and task.pages:
+        a, b = task.pages
+        if 1 <= a <= len(pages):
+            return a - 1, min(b, len(pages)) - 1, task.chapter
+    if start is None and not task.chapter:
+        words = _topic_words(task)
+
+        def score(i: int, t: str) -> tuple[int, int, int, int]:
+            head = _CHAPTER_HEAD.search(_top(t))
+            line = t[head.start():].split("\n", 1)[0].lower() if head else ""
+            return (sum(w in line for w in words), sum(w in _top(t).lower() for w in words), sum(t.lower().count(w) for w in words), -i)
+
+        best = max(((score(i, t), i) for i, t in enumerate(pages)), default=((0, 0, 0, 0), 0)) if words else ((0, 0, 0, 0), 0)
+        if best[0][1] >= 1:
+            start = best[1]
+            if (m := _CHAPTER_HEAD.search(_top(pages[start]))):
+                chapter = m.group(1)
+    if start is None:
+        return None
+    end = start
+    for j in range(start + 1, min(len(pages), start + MAX_CHAPTER_PAGES)):
+        if _CHAPTER_HEAD.search(_top(pages[j])):
+            break
+        end = j
+    return start, end, chapter
+
+
+def find_chapter(book: Textbook, task: Task) -> ChapterFound | None:
+    """The chapter (or topic) a note names, and a spread of its own questions. None when the book has no questions there."""
+    span = _span(book, task)
+    if span is None:
+        return None
+    a, b, chapter = span
+    text = "\n".join((book.pages_text or [])[a:b + 1])
+    parts = _SECTION.split(text)[1:] or [text]      # question sections after an exercise/review heading, else the whole chapter
+    qs: dict[int, str] = {}
+    for part in parts:
+        for n, q in _numbered(part).items():
+            if len(q) >= 12 and _ASKING.search(q) and n not in qs:
+                qs[n] = q
+    if not qs:
+        return None
+    chosen = _spread(sorted(qs.items()), CHAPTER_QUESTIONS)
+    return ChapterFound(book, a + 1, b + 1, chapter, chosen)
+
+
 async def books_for(db, parent_id: uuid.UUID, kids: list[Child], subject: str) -> list[Textbook]:
     """Books that could hold this subject's homework: the child's own and shared ones, their grade first."""
     ids = [k.id for k in kids]
@@ -117,12 +211,24 @@ async def build(db, parent_id: uuid.UUID, kids: list[Child], tasks: list[Task], 
         books = await books_for(db, parent_id, kids, t.subject)
         found = next((f for b in books if (f := find_exercise(b, t))), None)
         title = task_title(t)
-        if found:
+        chapter = None
+        if not t.exercise and not found:
+            chapter = next((c for b in books if (c := find_chapter(b, t))), None)
+        if chapter:
+            label = f"Chapter {chapter.chapter}" if chapter.chapter else " ".join(_topic_words(t)[:3]).title() or "Chapter"
+            title = f"{t.subject}: {label}"
+            where = f" Open your {chapter.book.title} book, page{'s' if chapter.first != chapter.last else ''} {chapter.first}" + (f" to {chapter.last}" if chapter.first != chapter.last else "") + "."
+            qs = [family.QuestionIn(text=task_text(t) + where)] if re.search(r"\b(?:read|learn|revise|study)\b", t.text, re.IGNORECASE) else []
+            qs += [family.QuestionIn(text=txt, topic=f"{label}, question {n}") for n, txt in chapter.questions]
+            msg = f"{t.subject}: {label}, {len(chapter.questions)} practice questions from {chapter.book.title}, pages {chapter.first}-{chapter.last}"
+        elif found:
             qs = [family.QuestionIn(text=txt, topic=f"{exercise_label(t)}, question {n}") for n, txt in found.asked]
             qs += [family.QuestionIn(text=txt, topic=f"Extra practice: {exercise_label(t)}, question {n}") for n, txt in found.extra]
             if not qs:
                 found = None
-        if found:
+        if chapter:
+            pass
+        elif found:
             nums = ", ".join(str(n) for n, _ in found.asked)
             msg = f"{t.subject}: {exercise_label(t)}, question{'s' if len(found.asked) > 1 else ''} {nums} (from {found.book.title}, page {found.page})"
             if found.extra:

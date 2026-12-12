@@ -319,7 +319,7 @@ async def _homework_from_message(db, settings: Settings, parent: Teacher, form: 
     """A verified parent's message that looks like homework (text, photo or PDF) becomes homework. None = just a hello."""
     import asyncio
 
-    from app.homework_text import guess_meta, pdf_text, split_questions
+    from app.homework_text import guess_meta, non_homework_reason, pdf_text, split_questions
     from app.homework_from_note import build as build_from_note
     from app.school_note import parse_note
     from app.routers import family
@@ -344,6 +344,8 @@ async def _homework_from_message(db, settings: Settings, parent: Teacher, form: 
         _LAST_ADDED[parent.phone] = built.homework_ids
         lines = "\n".join(f"• {m}" for m in built.lines)
         return f"Added {len(built.homework_ids)} homework for {who}:\n{lines}\nIt's on the tablet now. Reply UNDO to take it back."
+    if (why := non_homework_reason(raw)):
+        raise ACIError("NOT_HOMEWORK", why, 400)
     questions = split_questions(raw)
     if not media and len(questions) < 2 and len(raw) < 40:
         return None  # "Hi", "thanks": not homework

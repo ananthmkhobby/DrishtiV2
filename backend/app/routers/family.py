@@ -31,10 +31,10 @@ from app.models.practice_question import PracticeQuestion
 from app.models.practice_station import PracticeStation
 from app.models.session import Session
 from app.models.teacher import Teacher
-from app import demo
+from app import demo, jee_pilot
 from app.config import Settings, get_settings
 from app.data.coach_cards import card_for
-from app.homework_text import guess_meta, pdf_text, split_questions
+from app.homework_text import guess_meta, non_homework_reason, pdf_text, split_questions
 from app.school_note import parse_note, task_title
 from app.services import personalise, practice_service
 from app.services.misconception_library import parse_grade
@@ -116,6 +116,11 @@ class HomeworkIn(BaseModel):
     grade: str | None = Field(default=None, max_length=50)
     due_on: date | None = None
     questions: list[QuestionIn] = Field(min_length=1, max_length=50)
+
+
+class JeePilotIn(BaseModel):
+    child_id: uuid.UUID | None = None  # none = every child in the family
+    subjects: list[Literal["maths", "physics", "chemistry"]] = Field(default_factory=lambda: ["maths", "physics", "chemistry"], min_length=1, max_length=3)
 
 
 class ConceptIn(BaseModel):
@@ -390,6 +395,20 @@ async def _scan_photo(data: bytes, settings: Settings, subject: str | None = Non
         raise ACIError("PHOTO_FAILED", "I couldn't read that photo. Try again with more light, or paste the text.", 502) from exc
 
 
+@router.post("/homework/jee-pilot", status_code=201)
+async def add_jee_pilot(body: JeePilotIn, db: DB, p: AnyPrincipal, tid: CurrentGuardian):
+    """Add the JEE pilot set (ten questions each of Maths, Physics and Chemistry) as homework, to try a student on exam-level questions."""
+    if body.child_id:
+        await _child_for(db, body.child_id, p)
+    out = []
+    for subject in dict.fromkeys(body.subjects):
+        hw = HomeworkIn(child_id=body.child_id, title=jee_pilot.TITLES[subject], subject=subject.capitalize(), grade="JEE",
+                        questions=[QuestionIn(**q) for q in jee_pilot.PILOT[subject]])
+        s = await _create_homework(db, tid, hw)
+        out.append({"homework_id": str(s.id), "title": s.title, "questions": len(hw.questions)})
+    return {"added": out}
+
+
 @router.post("/homework/read")
 async def read_homework_photo(
     p: AnyPrincipal, _: CurrentGuardian, settings: Settings = Depends(get_settings),
@@ -454,6 +473,8 @@ async def import_homework(
                 "title": "; ".join(task_title(t) for t in note.tasks), "subject": note.tasks[0].subject,
                 "due_on": (due_on or guess_meta(raw)[2]).isoformat() if (due_on or guess_meta(raw)[2]) else None,
                 "questions": len(built.homework_ids), "found": built.lines}
+    if (why := non_homework_reason(raw)):
+        raise ACIError("NOT_HOMEWORK", why, 400)
     questions = split_questions(raw)
     if not questions:
         raise ACIError("NO_QUESTIONS", "I couldn't find any questions in that. Try pasting the text.", 400)

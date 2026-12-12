@@ -1,3 +1,4 @@
+import type { Town } from "./route";
 /**
  * Drishti API client. Three kinds of token, each in its own localStorage key:
  *   device  - this tablet is linked to a family (lists children, starts homework)
@@ -64,7 +65,20 @@ export interface Child {
   reward_minutes: number | null;
   reward_label: string | null;
   answer_after_tries: number | null;
+  interests?: string[];
+  city?: string | null;
+  area?: string | null;
+  school_code?: string | null;
+  multiplayer_ok?: boolean;
 }
+
+/** The interests a parent can pick from (the server accepts only these). */
+export const INTERESTS: Record<string, string> = {
+  cricket: "Cricket", football: "Football", drawing: "Drawing and painting", crafts: "Making and crafts", music: "Music", dance: "Dance",
+  space: "Space and stars", animals: "Animals", nature: "Plants and nature", cooking: "Cooking and food", stories: "Stories and books",
+  vehicles: "Cars, trains and buses", robots: "Robots and machines", puzzles: "Puzzles and thinking games", coding: "Computers and coding",
+};
+export const MAX_INTERESTS = 5;
 
 export interface Reward {
   minutes: number;
@@ -249,6 +263,10 @@ export function getStationId(): string | null {
   }
 }
 
+/** The JEE pilot set (ten questions each of Maths, Physics, Chemistry) added as homework for one child. */
+export const addJeePilot = (childId: string, subjects: string[]) =>
+  request<{ added: { homework_id: string; title: string; questions: number }[] }>("guardian", "/homework/jee-pilot", json({ child_id: childId, subjects }));
+
 export function importHomework(form: FormData) {
   return request<{ homework_id: string; title: string; subject: string; due_on: string | null; questions: number; found: string[] }>("guardian", "/homework/import", {
     method: "POST",
@@ -266,7 +284,7 @@ export function readHomeworkPhoto(file: File) {
 export const revealAnswer = (stationId: string) =>
   request<{ answer: string; steps: string[] }>("station", `/practice-stations/${stationId}/reveal`, { method: "POST" });
 
-export const updateChild = (id: string, body: { reward_minutes?: number; reward_label?: string; answer_after_tries?: number }) =>
+export const updateChild = (id: string, body: { reward_minutes?: number; reward_label?: string; answer_after_tries?: number; interests?: string[]; city?: string; area?: string; school_code?: string; multiplayer_ok?: boolean }) =>
   request<Child>("guardian", `/children/${id}`, { method: "PATCH", body: JSON.stringify(body) });
 
 // ── Onboarding: register (QR) -> Wi-Fi -> code -> WhatsApp ───────────────────
@@ -399,3 +417,538 @@ export const townJoin = (childId: string, code: string) => request<{ id: string;
 export const townApprove = (id: string) => request<{ status: string }>("guardian", `/town/friendships/${id}/approve`, { method: "POST" });
 export const townEnd = (id: string) => request<void>("guardian", `/town/friendships/${id}`, { method: "DELETE" });
 export const townLog = (childId: string) => request<{ entries: { kind: "entered" | "met" | "said"; with: string | null; detail: string | null; at: string | null }[] }>("guardian", `/town/log?child_id=${childId}`).then((r) => r.entries);
+
+// Path builders for the ported street features
+const kid = (childId: string, path = "") => `/kid/children/${childId}/adventure${path}`;
+const hood = (childId: string, path = "") => `/kid/children/${childId}/neighbourhood${path}`;
+const market = (childId: string, path = "") => `/kid/children/${childId}/market${path}`;
+const showdown = (childId: string, path = "") => `/kid/children/${childId}/showdown${path}`;
+const jobs = (childId: string, path = "") => `/kid/children/${childId}/jobs${path}`;
+const race = (childId: string, path = "") => `/kid/children/${childId}/race${path}`;
+const duel = (childId: string, path = "") => `/kid/children/${childId}/duel${path}`;
+const play = (childId: string, path = "") => `/kid/children/${childId}/play${path}`;
+
+// ── Ported from the ACI street: rides, quests, races, buddy challenges, Market Day, buddies ───────────
+
+
+
+export interface ParentHomework {
+  homework_id: string;
+  title: string | null;
+  subject: string | null;
+  due_on: string | null;
+  total: number;
+  children: { child_id: string; name: string; solved: number; status: string }[];
+}
+
+
+export interface Correction {
+  attempt_id: string; question_id: string; question: string | null; by: "child" | "guardian";
+  read: string[]; said: string[]; state: string | null; review: "agreed" | "undone" | null; at: string | null; needs_look: boolean;
+}
+
+export const parentCorrect = (attemptId: string, lines: string[]) => request<Attempt>("guardian", `/family/attempts/${attemptId}/correct`, json({ lines }));
+
+export const reviewCorrection = (attemptId: string, decision: "agree" | "undo") =>
+  request<{ attempt_id: string; review: string }>("guardian", `/family/corrections/${attemptId}`, json({ decision }));
+
+
+export const parentLogin = (email: string, password: string) =>
+  request<{ access_token: string }>(null, "/auth/login", json({ email, password }));
+
+/** A parent creates an account and is signed in. Children never do: a parent adds them afterwards. */
+export const registerParent = (body: { name: string; email: string; password: string; adult: boolean; accept_terms: boolean; setup_code?: string }) =>
+  request<{ access_token: string }>(null, "/auth/register", json(body));
+
+
+export const parentHomework = () => request<{ homework: ParentHomework[] }>("guardian", "/homework");
+
+export interface Hint { hint: string; level: number; asked: number; can_ask_again: boolean; repeated?: boolean; message?: string | null }
+
+export interface StudyPage { id: string; title: string; subject: string | null; summary: string; key_terms: { term: string; meaning: string }[]; figures: string[] }
+
+export interface StudyTurn { role: "student" | "tutor"; text: string }
+
+
+export const askForHint = (stationId: string) =>
+  request<Hint>("station", `/practice-stations/${stationId}/hint`, { method: "POST" });
+
+
+export function scanPage(stationId: string, jpeg: Blob, replace = false): Promise<StudyPage> {
+  const form = new FormData();
+  form.append("image", jpeg, "page.jpg");
+  form.append("replace", String(replace));
+  return request<StudyPage>("station", `/practice-stations/${stationId}/page/scan`, { method: "POST", body: form });
+}
+
+
+export const getStudy = (stationId: string) =>
+  request<{ pages: StudyPage[]; messages: StudyTurn[]; kind?: "homework" | "revise"; finished?: boolean; child_id?: string | null }>("station", `/practice-stations/${stationId}/page`);
+
+
+export const finishReading = (stationId: string) =>
+  request<{ finished: boolean }>("station", `/practice-stations/${stationId}/finish-reading`, { method: "POST" });
+
+
+export function askAboutPage(stationId: string, input: { text?: string; audio?: Blob }): Promise<{ transcript: string; reply: string }> {
+  const form = new FormData();
+  if (input.text) form.append("text", input.text);
+  if (input.audio) form.append("audio", input.audio, "question");
+  return request("station", `/practice-stations/${stationId}/page/ask`, { method: "POST", body: form });
+}
+
+
+export const newStudySession = (stationId: string) =>
+  request<void>("station", `/practice-stations/${stationId}/page`, { method: "DELETE" });
+
+// ── Parent: write homework and manage its questions ──────────────────────────
+
+
+export interface QuestionItem { id: string; position: number; text: string; final_answer: string | null; solution_steps: string[]; common_mistakes: string[] }
+
+export interface NewQuestion { text: string; final_answer?: string | null; solution_steps?: string[]; common_mistakes?: string[] }
+
+
+export const createHomework = (b: { title: string; subject: string; grade?: string | null; due_on?: string | null; child_id?: string | null; questions: NewQuestion[] }) =>
+  request<{ homework_id: string; questions: number }>("guardian", "/homework", json(b));
+
+export const listQuestions = (homeworkId: string) =>
+  request<{ questions: QuestionItem[] }>("guardian", `/homework/${homeworkId}/questions`);
+
+export const addQuestion = (homeworkId: string, q: NewQuestion) =>
+  request<QuestionItem>("guardian", `/homework/${homeworkId}/questions`, json(q));
+
+export const removeQuestion = (homeworkId: string, questionId: string) =>
+  request<void>("guardian", `/homework/${homeworkId}/questions/${questionId}`, { method: "DELETE" });
+
+// ── Building blocks: go back one step and check the basics ───────────────────
+
+
+export interface StepBackProbe {
+  status: "asked" | "understood" | "gap";
+  level?: number;
+  of?: number;
+  skill?: string;
+  why?: string;
+  question?: string;
+  kind?: "short" | "choice" | "free";
+  choices?: string[];
+  correct?: boolean;
+  /** A short reminder of the skill, shown after a wrong answer. */
+  teach?: string | null;
+  message?: string | null;
+  checked?: { skill: string; ok: boolean }[];
+}
+
+
+export const startStepBack = (stationId: string) =>
+  request<StepBackProbe>("station", `/practice-stations/${stationId}/step-back`, { method: "POST" });
+
+export const answerStepBack = (stationId: string, answer: string) =>
+  request<StepBackProbe>("station", `/practice-stations/${stationId}/step-back/answer`, json({ answer }));
+
+
+export interface AiUsage {
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  usd: number;
+  by_purpose: { purpose: string; model: string; calls: number; input_tokens: number; cached_tokens: number; output_tokens: number; usd: number }[];
+  note: string;
+}
+
+export const getAiUsage = () => request<AiUsage>("guardian", "/ai-usage");
+
+// ── The daily adventure (kid) and the family's growth and privacy controls (parent) ──
+
+
+export interface PlanItem { id: string; type: string; title: string; label: string | null; status: "todo" | "done"; stars: number; review: boolean }
+
+export interface Adventure {
+  day: string; buddy: { name: string; emoji: string }; mood: string | null; stars: number; streak: number; done: number; total: number;
+  can_add_more: boolean; items: PlanItem[];
+}
+
+export interface ActivityStep { index: number; prompt: string; kind: "choice" | "short" | "reflect"; choices: string[]; done: boolean }
+
+export interface Activity {
+  id: string; type: string; title: string; intro: string; passage?: string; closing?: string; status: string; speak?: boolean;
+  steps?: ActivityStep[]; moods?: string[]; mood?: string | null;
+}
+
+export interface StepResult {
+  done: boolean; kind: string; correct?: boolean; feedback: string; question?: string | null; hint?: string | null; answer?: string;
+  concern?: boolean; heard?: string | null;
+}
+
+export interface Finish {
+  score?: number; stars: number; praise?: string; closing?: string; already?: boolean;
+  skill?: { label: string; level: string; secure: boolean; became_secure: boolean; next: string | null } | null;
+}
+
+
+export const getAdventure = (childId: string) => request<Adventure>("device", kid(childId));
+
+export const getActivity = (childId: string, itemId: string) => request<Activity>("device", kid(childId, `/${itemId}`));
+
+export function answerActivityStep(childId: string, itemId: string, step: number, input: { text?: string; audio?: Blob }): Promise<StepResult> {
+  const form = new FormData();
+  form.append("step", String(step));
+  if (input.text) form.append("text", input.text);
+  if (input.audio) form.append("audio", input.audio, "answer");
+  return request<StepResult>("device", kid(childId, `/${itemId}/answer`), { method: "POST", body: form });
+}
+
+export const finishActivity = (childId: string, itemId: string) => request<Finish>("device", kid(childId, `/${itemId}/finish`), { method: "POST" });
+
+export const postMood = (childId: string, mood: string) => request<{ mood: string; feedback: string }>("device", kid(childId, "/mood"), json({ mood }));
+
+export const addMoreActivity = (childId: string, type: string) => request<{ id: string }>("device", kid(childId, "/more"), json({ type }));
+
+
+export interface Growth {
+  band: string; streak: number; stars: number;
+  strands: { strand: string; working_on: string | null; skills: { key: string; label: string; mastery: number; level: string; secure: boolean; seen: number }[] }[];
+  flags: { level: "note" | "high" | "mood"; text: string; day: string }[];
+  explored: string[]; moods: { day: string; mood: string }[]; friend_chats?: FriendTranscript[];
+  consent: { at: string | null; version: string | null };
+}
+
+export const getGrowth = (childId: string) => request<Growth>("guardian", `/children/${childId}/growth`);
+
+export const setConsent = (childId: string, agree: boolean) => request<{ consented: boolean }>("guardian", `/children/${childId}/consent`, json({ agree }));
+
+export const exportChild = (childId: string) => request<Record<string, unknown>>("guardian", `/children/${childId}/export`);
+
+export const eraseChildData = (childId: string) =>
+  request<{ skills: number; plans: number; attempts: number; photos: number; messages: number }>("guardian", `/children/${childId}/data`, { method: "DELETE" });
+
+export const purgePhotos = () => request<{ retention_days: number; deleted: number }>("guardian", "/family/privacy/purge-photos", { method: "POST" });
+
+// ── The neighbourhood: pretend friends to ask (seniors) and to help (juniors) ──
+
+
+export interface StreetFriend {
+  id: string; name: string; age: number; grade: number; role: "senior" | "junior"; home: string; place: string; x: number; emoji: string;
+  story: string; loves: string; knows: string | null; label: string; can: "ask" | "help";
+  setting?: "stall" | "bench" | "steps" | "play" | null; // how a place without its own model is drawn
+}
+
+export interface StreetInfo { name: string; from: number; to: number }
+
+export interface World {
+  city: string; street: string; note: string; label: string; friends: StreetFriend[]; chats_left: number;
+  streets?: StreetInfo[]; // the lane is three streets end to end
+  town?: Town; // the cross streets and the places along them: the street is built from this, and routes and directions use it
+  festival?: number; // 0-3: how dressed up the street is, from the Street Showdowns the school has won
+  me?: { name: string; avatar: string; grade: string | null; nickname: string }; // the child's own profile card (their real name is for their eyes only)
+  classmates?: { enabled: boolean }; // real classmates can be seen on the street (a parent switched it on)
+  lesson_today?: { title: string; available: boolean } | null; // something the child read today that a little friend can ask about
+  today: { id: string; friend_id: string; mode: string; status: string; stars: number }[];
+}
+
+export interface SceneLine { who: "senior" | "junior"; name: string; emoji: string; text: string }
+
+export interface Scene { title: string; topic: string; takeaway: string; label: string; lines: SceneLine[] }
+
+export interface FriendChatView {
+  id: string; friend: StreetFriend; mode: "ask" | "help"; status: string; gets_it: boolean; turns: { role: "child" | "friend"; text: string }[];
+  turns_left: number; can_finish: boolean; ambiguous: boolean;
+}
+
+export interface SayResult { reply: string; gets_it: boolean; turns_left: number; friend_name: string; concern?: boolean; private?: boolean; off_topic?: boolean; ended?: boolean; heard?: string | null }
+
+export interface ChatFinish {
+  mode: "ask" | "help"; friend_name: string; stars: number; score: number | null; gets_it: boolean; praise?: string; already?: boolean;
+  criteria: { text: string; met: boolean }[]; skill: { label: string; level: string; secure: boolean } | null;
+}
+
+
+export const getWorld = (childId: string) => request<World>("device", hood(childId));
+
+export const getScene = (childId: string, friendId: string) => request<Scene>("device", hood(childId, `/${friendId}/scene`));
+
+export const startFriendChat = (childId: string, friendId: string, mode: "ask" | "help") =>
+  request<FriendChatView>("device", hood(childId, `/${friendId}/start`), json({ mode }));
+
+export function sayToFriend(childId: string, chatId: string, input: { text?: string; audio?: Blob }): Promise<SayResult> {
+  const form = new FormData();
+  if (input.text) form.append("text", input.text);
+  if (input.audio) form.append("audio", input.audio, "say");
+  return request<SayResult>("device", hood(childId, `/chat/${chatId}/say`), { method: "POST", body: form });
+}
+
+export const finishFriendChat = (childId: string, chatId: string) => request<ChatFinish>("device", hood(childId, `/chat/${chatId}/finish`), { method: "POST" });
+
+
+export interface FriendTranscript { day: string; friend: string; mode: string; stars: number; gets_it: boolean; turns: { role: string; text: string }[] }
+
+
+// ─── WhatsApp inbox: a parent forwards homework to our number ───────────────
+
+
+export interface InboxItem {
+  id: string; at: string | null;
+  status: "received" | "processing" | "ready" | "held" | "failed" | "needs_child" | "ignored";
+  kind: "worksheet" | "revise" | "other" | null; title: string | null; subject: string | null; due_on: string | null;
+  questions: number; held_reason: string | null; notes: string | null; child: string | null; homework_id: string | null;
+  preview: string | null; files: number;
+}
+
+export interface WhatsAppStatus {
+  enabled: boolean; configured: boolean; connected: boolean; phone: string | null; number: string | null;
+  sandbox_join: string | null; replies_on: boolean; inbox: InboxItem[];
+}
+
+export const getWhatsApp = () => request<WhatsAppStatus>("guardian", "/family/whatsapp");
+
+export const whatsappLinkCode = () =>
+  request<{ code: string; expires_at: string; number: string | null; sandbox_join: string | null }>("guardian", "/family/whatsapp/link-code", { method: "POST" });
+
+export const disconnectWhatsApp = () => request<void>("guardian", "/family/whatsapp", { method: "DELETE" });
+
+export const approveInbox = (id: string) => request<{ homework_id: string; status: string }>("guardian", `/family/inbox/${id}/approve`, { method: "POST" });
+
+export const discardInbox = (id: string) => request<void>("guardian", `/family/inbox/${id}`, { method: "DELETE" });
+
+
+// ─── Ride fares: a maths question before a metro or auto ride ───────────────
+export type FareKind = "metro" | "auto";
+/** The only places a fare may name: nothing a child types reaches a question. */
+export const FARE_PLACES = ["Market Street", "Lake Road", "School Lane"] as const;
+
+export interface FareState { label: string; kind: FareKind; order: MarketOrder | null; fares_left: number }
+
+export const getFare = (childId: string, kind: FareKind, to: string) => request<FareState>("device", `/kid/children/${childId}/ride/fare`, json({ kind, to }));
+
+// ─── Market Day: maths orders at a stall ────────────────────────────────────
+export interface MarketOrder {
+  id: string; text: string; unit: "₹" | "cm" | "m" | null; stall: string; customer: { name: string; emoji: string }; tries: number; hint: string | null; level: number;
+  options?: string[] | null; // a multiple-choice question: answered by tapping one, which sends its position
+  subject?: "maths" | "science" | "life";
+}
+
+export interface MarketState {
+  label: string; open: boolean; order: MarketOrder | null; closing: boolean; streak: number;
+  today: { served: number; done: number; cap: number; tips: number; shift: { done: number; of: number } };
+  stall: { title: string; level: number; served_total: number; next_at: number | null };
+  team: { enabled: boolean; served?: number; goal?: number }; // a school's street-fair meter: numbers only
+}
+
+export interface MarketAnswer { correct: boolean; done: boolean; message: string; hint?: string; tries_left?: number; revealed?: boolean; answer?: string; explain?: string | null; tip?: number }
+
+export interface MarketHint { done: boolean; hint?: string; revealed?: boolean; answer?: string; explain?: string; message?: string }
+
+
+export const getMarket = (childId: string) => request<MarketState>("device", market(childId));
+
+export const answerOrder = (childId: string, orderId: string, answer: string) => request<MarketAnswer>("device", market(childId, `/order/${orderId}/answer`), json({ answer }));
+
+export const hintOrder = (childId: string, orderId: string) => request<MarketHint>("device", market(childId, `/order/${orderId}/hint`), { method: "POST" });
+/** The screen is now showing this question: starts the clock for how long the child takes. Said once per question. */
+export const shownOrder = (childId: string, orderId: string) => request<{ ok: boolean }>("device", market(childId, `/order/${orderId}/shown`), { method: "POST" });
+
+export const skipOrder = (childId: string, orderId: string) => request<{ done: boolean; message: string }>("device", market(childId, `/order/${orderId}/skip`), { method: "POST" });
+
+// ─── Street Showdown: a school's live round, against one clock ──────────────
+export interface ShowdownState {
+  label: string; status: "none" | "running" | "won" | "timeup"; rounds_left: number; can_start: boolean;
+  showdown: { round: number; length: number; goal: number; served: number; players: number; ends_in: number } | null; // numbers only: never names or scores
+  you: { joined: boolean; done: number; of: number; served: number };
+  order: MarketOrder | null; festival: { level: number; wins: number; next_at: number | null };
+}
+
+export const getShowdown = (childId: string) => request<ShowdownState>("device", showdown(childId));
+
+export const startShowdown = (childId: string) => request<ShowdownState>("device", showdown(childId, "/start"), { method: "POST" });
+
+export const joinShowdown = (childId: string) => request<ShowdownState>("device", showdown(childId, "/join"), { method: "POST" });
+
+// ─── Delivery jobs: an order arrives, is collected at one place and handed over at another ─────────────
+export interface JobPlace { id: string; name: string; kind: string; emoji: string; street: string; street_name: string; x: number; z: number }
+
+export interface JobStage {
+  i: number; type: "visit" | "spot" | "event"; reached: boolean; done: boolean;
+  label?: string | null; // what the child is doing here, in words ("Pay for the lemons")
+  role?: "pickup" | "dropoff" | "errand" | "spot"; place?: JobPlace; // a visit: the shop or door
+  at?: { x: number; z: number; name: string }; // a spot or an event: the corner where something happens
+  story?: string | null; // a Street Quest chapter, told on arriving
+}
+
+export interface Job {
+  id: string; status: "offered" | "active" | "delivered"; template: string; title: string; emoji: string; item: string;
+  quest?: boolean; // today's Street Quest
+  page?: QuestPage | null; // the page the mystery is about, when it is made from one the child scanned
+  story?: string | null; mission?: boolean; // a mission is a knowledge quest: the story says why the child is going
+  current: number | null; stages: JobStage[]; steps: number; tips_up_to: number; tip: number;
+  route: [number, number][]; // pickup to dropoff, along the streets
+  challenge: MarketOrder | null; // the question at the place the child has reached: only sent once they are there
+  situation: { title: string; scene: string; options: string[] } | null; // the real-life moment: only sent once they are at the corner
+}
+/** The page (or homework) a mystery is about: its title, and the topic the AI found once the mystery exists. */
+export interface QuestPage { title: string; topic: string; subject: string }
+
+export interface QuestState {
+  status: "available" | "offered" | "active" | "done";
+  page: QuestPage | null;
+  done: { title: string | null; emoji: string | null; outro: string | null } | null;
+  stamps: number; per_landmark: number;
+  landmarks: { name: string; emoji: string; line: string }[];
+  next: { name: string; emoji: string; need: number } | null;
+}
+
+export interface JobsState {
+  label: string; offer: Job | null; active: Job | null; can_offer: boolean;
+  today: { delivered: number; tips: number; cap: number };
+  quest?: QuestState; // the Street Quest and the stamp book
+}
+
+export interface EventFeedback { score: 0 | 1 | 2; message: string; best: string; lesson: string; skill: string; state: JobsState }
+
+
+export const getJobs = (childId: string) => request<JobsState>("device", jobs(childId));
+
+export const offerJob = (childId: string) => request<JobsState>("device", jobs(childId, "/offer"), { method: "POST" });
+
+export const startQuest = (childId: string) => request<JobsState>("device", jobs(childId, "/quest"), { method: "POST" });
+
+export const acceptJob = (childId: string, id: string) => request<JobsState>("device", jobs(childId, `/${id}/accept`), { method: "POST" });
+
+export const declineJob = (childId: string, id: string) => request<JobsState>("device", jobs(childId, `/${id}/decline`), { method: "POST" });
+
+export const reachStage = (childId: string, id: string, stage: number) => request<JobsState>("device", jobs(childId, `/${id}/reach`), json({ stage }));
+
+export const answerEvent = (childId: string, id: string, stage: number, choice: number) => request<EventFeedback>("device", jobs(childId, `/${id}/event`), json({ stage, choice }));
+
+export const abandonJob = (childId: string, id: string) => request<JobsState>("device", jobs(childId, `/${id}/abandon`), { method: "POST" });
+
+// ─── How a child is learning, in plain words, for their parent ──────────────
+export interface LearningSubject { subject: string; title: string; strong: string[]; building: string[]; note: string | null; working_above_grade: boolean; working_below_grade: boolean }
+
+export interface Learning { has_data: boolean; answers: number; subjects: LearningSubject[]; habits: string[]; note: string }
+
+export const getLearning = (childId: string) => request<Learning>("guardian", `/children/${childId}/learning`);
+
+// ── Buddies: two children paired by both parents (the code goes from one grown-up to the other) ──
+
+
+export interface BuddyInfo { id: string; avatar: string; nickname: string; created_at: string | null }
+
+export interface BuddyList { buddies: BuddyInfo[]; pending_invite_until: string | null; max: number }
+
+export interface KidBuddy { id: string; avatar: string; nickname: string; here: boolean }
+
+export const makeBuddyInvite = (childId: string) =>
+  request<{ code: string; expires_at: string }>("guardian", `/children/${childId}/buddy-invites`, { method: "POST" });
+
+export const acceptBuddyInvite = (childId: string, code: string) =>
+  request<BuddyInfo>("guardian", "/buddy-invites/accept", json({ code, child_id: childId }));
+
+export const parentBuddies = (childId: string) => request<BuddyList>("guardian", `/children/${childId}/buddies`);
+
+export const endBuddy = (buddyId: string) => request<void>("guardian", `/buddies/${buddyId}`, { method: "DELETE" });
+
+export const kidBuddies = (childId: string) => request<{ buddies: KidBuddy[] }>("device", `/kid/children/${childId}/buddies`);
+
+// ── Buddy Race: a car two buddies drive together; it moves when both have answered ──
+
+
+export interface RaceCar { level: number; name: string; races: number }
+
+export interface RaceState {
+  label: string;
+  status: "none" | "lobby" | "running" | "finished" | "timeup";
+  buddy_id?: string; role?: "starter" | "guest";
+  buddy?: { avatar: string; nickname: string };
+  checkpoints?: number; progress?: number; length?: number; ends_in?: number; lobby_ends_in?: number;
+  you?: { done: number }; buddy_done?: number; waiting?: boolean;
+  order?: MarketOrder | null; car?: RaceCar; reward?: { car: RaceCar; street_win: boolean };
+}
+
+export const getRace = (childId: string) => request<RaceState>("device", race(childId));
+
+export const startRace = (childId: string, buddyId: string) => request<RaceState>("device", race(childId, "/start"), json({ buddy_id: buddyId }));
+
+export const joinRace = (childId: string) => request<RaceState>("device", race(childId, "/join"), { method: "POST" });
+
+export const cancelRace = (childId: string) => request<RaceState>("device", race(childId, "/cancel"), { method: "POST" });
+
+// ── Buddy Challenge: each buddy learns half a concept, sends the other a challenge (menu picks only), and they finish together ──
+
+
+export interface DuelConcept { key: string; title: string; emoji: string; tagline: string; halves: string[] }
+
+export interface DuelCard { title: string; steps: string[]; example: string }
+
+export interface DuelMenu { levels: string[]; stories: string[]; cheers: string[]; picks: number }
+
+export type DuelPhase = "waiting" | "invited" | "learn" | "make" | "waiting_challenge" | "answer" | "waiting_buddy" | "finishing" | "finished";
+
+export interface DuelState {
+  label: string; concepts: DuelConcept[];
+  status: "none" | "lobby" | "running" | "finished";
+  buddy_id?: string; role?: "starter" | "guest"; phase?: DuelPhase;
+  buddy?: { avatar: string; nickname: string };
+  concept?: { key: string; title: string; emoji: string; tagline: string };
+  my_half?: DuelCard; buddy_half?: DuelCard;
+  order?: MarketOrder | null; menu?: DuelMenu | null; previews?: string[] | null; cheer?: string | null;
+  stickers?: string[]; buddy_step?: "reading" | "making" | "answering" | "done" | null;
+}
+
+export const getDuel = (childId: string) => request<DuelState>("device", duel(childId));
+
+export const startDuel = (childId: string, buddyId: string, concept: string) => request<DuelState>("device", duel(childId, "/start"), json({ buddy_id: buddyId, concept }));
+
+export const joinDuel = (childId: string) => request<DuelState>("device", duel(childId, "/join"), { method: "POST" });
+
+export const readyDuel = (childId: string) => request<DuelState>("device", duel(childId, "/ready"), { method: "POST" });
+
+export const sendDuel = (childId: string, picks: { level: number; pick: number; story: number; cheer: number }) => request<DuelState>("device", duel(childId, "/send"), json(picks));
+
+export const cancelDuel = (childId: string) => request<DuelState>("device", duel(childId, "/cancel"), { method: "POST" });
+
+// ── Street game ──────────────────────────────────────────────────────────────
+export interface PlayState {
+  free_runs: number; runs_left: number; runs_used: number; locked: boolean; best: number;
+  homework: { id: string; title: string; subject: string | null; unlocked: boolean }[];
+  notebook_available: boolean; can_skip: boolean; skips_left: number;
+  rewards: { homework: number; notebook: number; skip: number };
+}
+
+export interface PlayVerdict { ok: boolean; reason: string | null; visible: number; answered: number; matches: string; note: string; message: string }
+
+export const getPlay = (childId: string) => request<PlayState>("device", play(childId));
+
+export const startRun = (childId: string) => request<PlayState & { run_id: string }>("device", play(childId, "/run"), { method: "POST" });
+
+export const finishRun = (childId: string, runId: string, r: { score: number; distance: number; coins: number; ms: number }) =>
+  request<PlayState & { score: number; distance: number; coins: number; new_best: boolean }>("device", play(childId, `/run/${runId}/finish`), json({ score: r.score, distance: r.distance, coins: r.coins, duration_ms: r.ms }));
+
+export function unlockWithPage(childId: string, photo: Blob, homeworkId?: string) {
+  const form = new FormData();
+  form.append("photo", photo, "page.jpg");
+  if (homeworkId) form.append("homework_id", homeworkId);
+  return request<PlayState & { ok: boolean; runs: number; verdict: PlayVerdict }>("device", play(childId, "/unlock/page"), { method: "POST", body: form });
+}
+
+export const unlockSkip = (childId: string) => request<PlayState & { runs: number }>("device", play(childId, "/unlock/skip"), { method: "POST" });
+
+// ── First boot of a Drishti Home box ─────────────────────────────────────────
+
+
+export interface SetupCheck { id: string; label: string; state: "ok" | "warn" | "fail"; detail: string }
+
+export interface SetupStatus { first_run: boolean; code_required: boolean; checks: SetupCheck[] }
+
+
+export const setupStatus = () => request<SetupStatus>(null, "/setup/status");
+
+/** One photo from the box's USB camera, so a parent can see the desk before a child does. Only works while the box has no family yet. */
+export async function setupSnapshot(): Promise<Blob> {
+  const res = await fetch(`${BASE}/setup/camera/snapshot?t=${Date.now()}`, { cache: "no-store" });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, body.error ?? "UNKNOWN", body.message ?? res.statusText);
+  }
+  return res.blob();
+}

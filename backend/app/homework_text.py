@@ -14,8 +14,33 @@ _WHATSAPP = re.compile(
 _NUMBERED = re.compile(r"^\s*(?:Q(?:uestion)?\.?\s*)?(\d{1,2})\s*[.):\-]\s+(\S.*)$", re.IGNORECASE)
 
 
+# A forwarded header ("*Message from School :*"), a greeting or a sign-off is never a question.
+_NOISE = re.compile(
+    r"^\W*(?:(?:message|msg|note|notice|circular|announcement)\b[^.?]{0,30}[:\-]?\W*"
+    r"|(?:dear|hello|hi|good (?:morning|evening|afternoon))\b[^.?]{0,40}[,:]?\W*"
+    r"|(?:regards|warm regards|best regards|thanks|thank you|sincerely|yours|principal|class teacher|headmistress|headmaster)\b.*)$",
+    re.IGNORECASE)
+_NOTICE = re.compile(
+    r"\b(?:absent|absence|not attended|has not attended|attendance|late fee|fees?\b|fee due|holiday|ptm|parent[- ]teacher meeting|"
+    r"circular|bus|transport|uniform|picnic|annual day|sports day|school (?:will be )?(?:closed|reopen)|admit card|report card)\b", re.IGNORECASE)
+_HOMEWORK_WORDS = re.compile(
+    r"\b(?:homework|home work|assignment|exercise|chapter|worksheet|solve|practice|learn|revise|revision|write|read|project|"
+    r"complete|do the|questions?)\b", re.IGNORECASE)
+
+
+def non_homework_reason(text: str) -> str | None:
+    """A short reason when this reads as a school notice (absence, fees, holiday...) and not homework. Mixed messages pass."""
+    if len([ln for ln in text.splitlines() if _NUMBERED.match(_WHATSAPP.sub("", ln))]) >= 2:
+        return None  # numbered questions: treat as homework whatever else it says
+    body = " ".join(ln for ln in text.splitlines() if not _NOISE.match(_WHATSAPP.sub("", ln).strip("*_~ ")))
+    if _NOTICE.search(body) and not _HOMEWORK_WORDS.search(body):
+        return "This looks like a school notice (about absence, fees, a holiday or an event), not homework, so I haven't added it."
+    return None
+
+
 def split_questions(text: str) -> list[str]:
     lines = [_WHATSAPP.sub("", ln).rstrip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    lines = [ln for ln in lines if not _NOISE.match(ln.strip("*_~ "))]
 
     items: list[list[str]] = []
     for ln in lines:

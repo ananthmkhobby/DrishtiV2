@@ -11,6 +11,8 @@ const nextConfig: NextConfig = {
     // ngrok tunnels — the wildcard covers any xxxx.ngrok-free.app domain
     "*.ngrok-free.app",
     "*.ngrok.io",
+    // Cloudflare quick tunnels (a phone reaching this dev server over https)
+    "*.trycloudflare.com",
   ],
 
   // Old bookmarks of the parent page land on the guardian page.

@@ -239,3 +239,68 @@ def test_end_of_chapter_questions_with_sub_parts_and_a_page_break():
     assert [n for n, _ in f.asked] == [1, 2, 3] and "(ii) second" in f.asked[0][1]
     assert f.asked[2][1].endswith("used as manure. Explain how.")   # the question that continues on the next page is whole
     assert [n for n, _ in f.extra] == [4]
+
+
+# ─── A chapter or a topic instead of a named exercise ─────────────────────────
+
+CHAPTERS = [
+    "Chapter 4 Decimals\nDecimals are numbers with a point.",
+    "Exercise 4 A\n1. Write 0.5 as a fraction\n2. Add 1.2 and 3.4",
+    "Chapter 5 Fractions\nA fraction is a part of a whole.",
+    "Exercise 5 A\n1. Add 1/4 and 2/4\n2. Subtract 1/8 from 5/8\n3. What is the simplest form of 6/8?\n4. Find 3/4 of 20\n"
+    "5. Compare 2/3 and 3/4\n6. Which is greater: 5/6 or 4/5?",
+    "7. Write three fractions equal to 1/2\n8. Find the sum of 1/3 and 1/6\n9. Divide 3/4 by 1/2\n10. Express 0.25 as a fraction\n"
+    "11. Round 3/7 to the nearest half\n12. Order 1/2, 1/3, 1/4 from the smallest",
+    "Chapter 6 Geometry\nExercise 6 A\n1. Name a shape with four equal sides",
+]
+
+
+def test_a_chapter_gives_a_spread_of_its_own_questions_and_stops_at_the_next_chapter():
+    from app.homework_from_note import CHAPTER_QUESTIONS, find_chapter
+    from app.school_note import parse_note
+
+    t = parse_note("Maths: chapter 5 fractions").tasks[0]
+    c = find_chapter(fake_book(pages=CHAPTERS), t)
+    assert (c.first, c.last, c.chapter) == (3, 5, "5")
+    nums = [n for n, _ in c.questions]
+    assert len(nums) == CHAPTER_QUESTIONS and nums == sorted(nums) and nums[0] == 1 and nums[-1] == 12
+    assert all(n <= 12 for n in nums)                       # nothing from Geometry
+    assert "Name a shape" not in " ".join(q for _, q in c.questions)
+
+
+def test_a_topic_alone_finds_its_chapter_and_a_page_range_is_honoured():
+    from app.homework_from_note import find_chapter
+    from app.school_note import parse_note
+
+    c = find_chapter(fake_book(pages=CHAPTERS), parse_note("Maths: fractions").tasks[0])
+    assert c is not None and c.chapter == "5" and c.first == 3
+    p = find_chapter(fake_book(pages=CHAPTERS), parse_note("Maths: solve pg 4-5").tasks[0])
+    assert p is not None and (p.first, p.last) == (4, 5)
+
+
+def test_nothing_is_invented_when_the_book_has_no_such_chapter_or_no_text():
+    from app.homework_from_note import find_chapter
+    from app.school_note import parse_note
+
+    assert find_chapter(fake_book(pages=CHAPTERS), parse_note("Maths: chapter 9 volcanoes").tasks[0]) is None
+    assert find_chapter(fake_book(pages=["", "", ""]), parse_note("Maths: chapter 5 fractions").tasks[0]) is None   # a scanned book with no text
+    assert find_chapter(fake_book(pages=["Chapter 5 Fractions\nAll prose, no questions."]), parse_note("Maths: chapter 5").tasks[0]) is None
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_chapter_note_becomes_homework_from_the_book(client: AsyncClient, db: AsyncSession):
+    from tests.test_onboarding import auth, twilio_call, verified_parent
+    sender, token = await verified_parent(client)
+    from sqlalchemy import select
+    mum = (await db.execute(select(Teacher).where(Teacher.phone == sender))).scalar_one()
+    book = fake_book(pages=CHAPTERS)
+    book.parent_id = mum.id
+    db.add(book)
+    await db.commit()
+
+    form, headers = twilio_call(sender, text="Maths: chapter 5 fractions")
+    r = await client.post(f"{V1}/whatsapp/twilio", data=form, headers=headers)
+    assert "Chapter 5, 8 practice questions from Mathematics Grade 6, pages 3-5" in r.text, r.text
+    kid = (await client.get(f"{V1}/children", headers=auth(token))).json()[0]["id"]
+    hw = (await client.get(f"{V1}/kid/children/{kid}/homework", headers=auth(token))).json()["homework"]
+    assert [(h["title"], h["total"]) for h in hw] == [("Maths: Chapter 5", 8)]

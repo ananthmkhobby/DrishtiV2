@@ -186,6 +186,7 @@ const IDLE_MS = 120_000; // nobody touched the device: back to the screensaver a
 
 /** After linking: screensaver -> who are you -> your PIN (or make one) -> the buddy's room -> homework when asked. */
 function Kids({ onUnlink, onLocked }: { onUnlink: () => void; onLocked: () => void }) {
+  const router = useRouter();
   const [children, setChildren] = useState<Child[] | null>(null);
   const [phase, setPhase] = useState<"saver" | "profiles" | "pin" | "room" | "homework" | "town">("saver");
   const [toTown, setToTown] = useState(false); // chose "Visit Namma Bengaluru" on the idle screen: after who-and-PIN, go there
@@ -231,8 +232,8 @@ function Kids({ onUnlink, onLocked }: { onUnlink: () => void; onLocked: () => vo
       if (child.has_pin) await unlockChild(child.id, entered);
       else { await setChildPin(child.id, entered); setChild({ ...child, has_pin: true }); }
       setPin(entered);
-      setPhase(toTown ? "town" : "room");
-      setToTown(false);
+      if (toTown) { setToTown(false); router.push(`/neighbourhood?child=${child.id}`); return; }
+      setPhase("room");
     } catch (e) {
       lost(e);
       setPinError(e instanceof ApiError ? e.message : "Something went wrong. Try again.");
@@ -295,6 +296,10 @@ function Homework({ child, pin, initialTab, onAsk, onBack, onLost }: { child: Ch
   const [picked, setPicked] = useState<KidHomework | null>(null);
   const [error, setError] = useState("");
   const [tab, setTab] = useState<"todo" | "history" | "books">(initialTab);
+  const [stand, setStand] = useState(false); // a phone propped on a stand: front camera, voice and a screen that stays on
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- the saved choice is only readable after mount
+  useEffect(() => { setStand(localStorage.getItem("drishti.stand") === "1"); }, []);
+  const chooseStand = (on: boolean) => { setStand(on); try { localStorage.setItem("drishti.stand", on ? "1" : "0"); } catch { /* storage disabled */ } };
 
   useEffect(() => {
     kidHomework(child.id).then((r) => { setItems(r.homework); setReward(r.reward); }).catch((e) => { onLost(e); setItems([]); });
@@ -305,7 +310,7 @@ function Homework({ child, pin, initialTab, onAsk, onBack, onLost }: { child: Ch
     try {
       const r = await startHomework(child.id, hw.homework_id, pin);
       setStation(r.access_token, r.station_id);
-      router.push("/learn");
+      router.push(stand ? "/learn?stand=1" : "/learn");
     } catch (e) {
       onLost(e);
       setError(e instanceof ApiError ? e.message : "Something went wrong. Try again.");
@@ -332,6 +337,12 @@ function Homework({ child, pin, initialTab, onAsk, onBack, onLost }: { child: Ch
       {tab === "todo" && reward && <RewardBanner childId={child.id} reward={reward} />}
       {tab === "todo" && items?.length === 0 && <p className="text-xl text-muted">Nothing to do right now. Enjoy your day!</p>}
       {tab === "todo" && error && <p role="alert" className="text-wrong">{error}</p>}
+      {tab === "todo" && (
+        <label className="flex items-center gap-3 rounded-2xl bg-paper px-4 py-3 text-lg">
+          <input type="checkbox" className="size-6 accent-[#4338ca]" checked={stand} onChange={(e) => chooseStand(e.target.checked)} />
+          <span><span className="font-semibold">📱 Phone on a stand</span><span className="block text-sm text-muted">Front camera and voice. Say hint, check, next or repeat.</span></span>
+        </label>
+      )}
       {tab === "todo" && <ul className="space-y-3 overflow-y-auto">
         {items?.map((h) => (
           <li key={h.homework_id}>

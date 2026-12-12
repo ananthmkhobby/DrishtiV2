@@ -4,6 +4,7 @@ import { addChild, updateChild, type Child, type ChildProgress, type CoachCard, 
 import { Avatar, AVATARS } from "@/components/Avatar";
 import { Badge, Button, Empty, Field, Icon, PageHeader, Progressbar, Sheet, SectionTitle, Skeleton, inputCls } from "./ui";
 import { FriendsSheet } from "./FriendsSheet";
+import { StreetSheet } from "./StreetSheet";
 import { loadChild, type Family, type Notify } from "./shared";
 
 const REWARD_MINUTES = [0, 15, 20, 30, 45, 60];
@@ -11,6 +12,7 @@ const REWARD_MINUTES = [0, 15, 20, 30, 45, 60];
 export function ChildrenView({ family, notify, refresh, openProgress }: { family: Family; notify: Notify; refresh: () => void; openProgress: (id: string) => void }) {
   const [rules, setRules] = useState<Child | null>(null);
   const [friends, setFriends] = useState<Child | null>(null);
+  const [street, setStreet] = useState<Child | null>(null);
   const [adding, setAdding] = useState(false);
   return (
     <div className="space-y-6">
@@ -47,6 +49,7 @@ export function ChildrenView({ family, notify, refresh, openProgress }: { family
                   <div className="mt-auto flex gap-2">
                     <Button variant="soft" className="flex-1" icon="eye" onClick={() => openProgress(c.id)}>Progress</Button>
                     <Button variant="soft" className="flex-1" onClick={() => setRules(c)}>Rules</Button>
+                    <Button variant="soft" className="flex-1" onClick={() => setStreet(c)}>Street</Button>
                     <Button variant="soft" className="flex-1" onClick={() => setFriends(c)}>Friends</Button>
                   </div>
                 </li>
@@ -54,6 +57,7 @@ export function ChildrenView({ family, notify, refresh, openProgress }: { family
             })}
           </ul>
         )}
+      {street && <StreetSheet kid={street} notify={notify} onClose={() => setStreet(null)} onSaved={refresh} />}
       {friends && <FriendsSheet kid={friends} notify={notify} onClose={() => setFriends(null)} />}
       {rules && <RulesSheet kid={rules} notify={notify} onClose={() => setRules(null)} onSaved={refresh} />}
       {adding && <AddChildSheet notify={notify} onClose={() => setAdding(false)} onSaved={refresh} />}

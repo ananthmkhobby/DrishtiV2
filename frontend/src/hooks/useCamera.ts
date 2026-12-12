@@ -4,8 +4,8 @@ import { sampleNotebookStream } from "@/lib/sampleNotebook";
 
 export type CameraState = "starting" | "ready" | "denied" | "unavailable";
 
-/** Rear camera live preview. getUserMedia needs a secure context (https or localhost). */
-export function useCamera() {
+/** Live camera preview: the rear camera by default, or the front one for a phone on a stand (the screen then faces the student). getUserMedia needs a secure context (https or localhost). */
+export function useCamera(facing: "environment" | "user" = "environment") {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [state, setState] = useState<CameraState>("starting");
@@ -18,7 +18,7 @@ export function useCamera() {
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
         audio: false,
       });
       streamRef.current = stream;
@@ -31,7 +31,7 @@ export function useCamera() {
     } catch (e) {
       setState(e instanceof DOMException && e.name === "NotAllowedError" ? "denied" : "unavailable");
     }
-  }, []);
+  }, [facing]);
 
   /** Demo: no webcam needed. Shows a canvas notebook that fills in as if a child were writing. */
   const startSample = useCallback(async () => {

@@ -11,7 +11,10 @@ import re
 from dataclasses import dataclass, field
 
 # A subject label is a run of capitals before a colon: "MATHS :", "SOCIAL STUDIES:", "ENGLISH -".
-_LABEL = re.compile(r"(?<![A-Za-z])([A-Z][A-Z &/]{2,24}?)\s*:\s*")
+# Parents also type them in lower case ("Maths: chapter 5"), so well-known subject names are accepted in any case.
+_SUBJECT_WORDS = (r"maths?|mathematics|science|english|hindi|kannada|tamil|telugu|sanskrit|biology|physics|chemistry|social studies|social science|sst|evs|"
+                  r"computers?|computer science|history|geography|civics|economics|gk|general knowledge")
+_LABEL = re.compile(rf"(?<![A-Za-z])((?i:{_SUBJECT_WORDS})|[A-Z][A-Z &/]{{2,24}}?)\s*:\s*")
 _NOT_SUBJECT = {"HW", "NOTE", "DATE", "CLASS", "SUB", "PS", "NB", "IMP", "IMPORTANT", "HOMEWORK", "REMINDER"}
 _SIGNOFF = re.compile(r"\b(?:regards|thanks|thank you|warm regards|sincerely|best wishes)\b.*$", re.IGNORECASE | re.DOTALL)
 _EXERCISE = re.compile(r"\bex(?:ercise|\.)?\s*[-:.]?\s*(\d{1,2}(?:\.\d+)?\s*[-.]?\s*[A-Za-z]?)\b", re.IGNORECASE)
@@ -76,7 +79,7 @@ def parse_note(text: str) -> Note:
     """No tasks means this is not a school note (a numbered question list, a greeting): the caller falls back."""
     flat = " ".join(text.split())
     flat = _SIGNOFF.sub("", flat)
-    marks = [m for m in _LABEL.finditer(flat) if m.group(1).strip() not in _NOT_SUBJECT and not m.group(1).strip().isdigit()]
+    marks = [m for m in _LABEL.finditer(flat) if m.group(1).strip().upper() not in _NOT_SUBJECT and not m.group(1).strip().isdigit()]
     if not marks:
         return Note([])
     head = flat[: marks[0].start()]
