@@ -27,6 +27,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Response, UploadFile
 from pydantic import BaseModel, Field
 
+from app.ai_health import RESTING, RESTING_CODE, is_ai_down
 from app.config import Settings, get_settings
 from app.dependencies import DB, AnyPrincipal, family_id
 from app.exceptions import ACIError
@@ -187,6 +188,8 @@ async def chat(child_id: uuid.UUID, body: ChatIn, db: DB, p: AnyPrincipal, setti
             raise ValueError("empty reply")
     except Exception as exc:
         log.warning("buddy chat failed: %s", exc)
+        if is_ai_down(exc):
+            raise ACIError(RESTING_CODE, RESTING, 503) from exc
         raise ACIError("BUDDY_UNAVAILABLE", "I lost my words for a second. Try again!", 502) from exc
     if await _flagged(client, reply):
         reply, data = f"Let's talk about something fun instead, {name}! Want a joke?", {"mood": "gentle"}
@@ -248,20 +251,20 @@ async def material(
 # ─── The buddy's voice: live replies as warm, expressive speech ───────────────
 
 _VOICE_STYLE = (
-    "Speak as a warm, kind older-sister storyteller talking to a young child. Indian English accent, melodious and "
-    "musical intonation, clear and unhurried, with natural pauses between sentences. "
+    "You are a warm, caring Indian school teacher talking to a child. Indian English, melodious and musical, natural and "
+    "expressive like a real person, never like a machine. Normal conversational speaking speed, the pace of a teacher talking in "
+    "class: not slow, not rushed. Natural short pauses only where a person would breathe, between ideas and before a new thought. "
 )
 _VOICE_MOOD = {
     "happy": "Bright, smiling and cheerful.",
     "excited": "Excited and proud, with rising energy.",
     "thinking": "Thoughtful and calm, as if working something out aloud.",
     "curious": "Wondering and curious, with lifting intonation.",
-    "proud": "Warm and proud, encouraging.",
-    "gentle": "Soft, soothing and reassuring, a little slower.",
-    # A teacher reading a question to a school student: clear, unhurried, stress on the chemical or maths terms, a pause before each new idea.
-    "teacher": "Now read as a patient, friendly school teacher dictating a question to a Class 6 to 10 student: slow and clear, "
-               "a short pause after each sentence and before each equation, say chemical and scientific names carefully and distinctly, "
-               "and lift your voice slightly at the end of a question.",
+    "proud": "Delighted and proud, with real warmth and rising energy, like a teacher who is genuinely happy for the child.",
+    "gentle": "Gentle, reassuring and encouraging, a smile in the voice, a touch softer on a hint, and a curious lift on any question.",
+    # Reading a question or a maths/science line: clear and friendly, the scientific words stressed, the voice lifting at the end of a question.
+    "teacher": "Read this as a clear, friendly question: calm and interested, say chemical and scientific names carefully and distinctly, "
+               "and let your voice lift a little at the end of a question.",
 }
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
 

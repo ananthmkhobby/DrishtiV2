@@ -1,6 +1,6 @@
 "use client";
-import { useState } from "react";
-import { addChild, updateChild, type Child, type ChildProgress, type CoachCard, type Independence } from "@/lib/api";
+import { useEffect, useState } from "react";
+import { addChild, learningRecord, updateChild, type LearningRecord, type Child, type ChildProgress, type CoachCard, type Independence } from "@/lib/api";
 import { Avatar, AVATARS } from "@/components/Avatar";
 import { Badge, Button, Empty, Field, Icon, PageHeader, Progressbar, Sheet, SectionTitle, Skeleton, inputCls } from "./ui";
 import { FriendsSheet } from "./FriendsSheet";
@@ -22,9 +22,11 @@ export function ChildrenView({ family, notify, refresh, openProgress }: { family
         : family.children.length === 0 ? (
           <Empty icon="users" title="Add your first child" body="Each child gets their own profile, buddy and progress." action={<Button icon="plus" onClick={() => setAdding(true)}>Add child</Button>} />
         ) : (
-          <ul className="grid gap-4 sm:grid-cols-2">
+          <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             {family.children.map((c) => {
-              const ind = family.indep[c.id]?.this_week;
+              const indAll = family.indep[c.id];
+              const ind = indAll?.this_week;
+              const early = !!ind && ind.total > 0 && !indAll?.enough_evidence;
               return (
                 <li key={c.id} className="pro-card pro-in flex flex-col gap-4 p-5">
                   <div className="flex items-center gap-4">
@@ -38,19 +40,19 @@ export function ChildrenView({ family, notify, refresh, openProgress }: { family
                   <div className="rounded-xl bg-paper p-3.5">
                     <div className="mb-2 flex items-baseline justify-between text-sm">
                       <span className="text-muted">Thinking on their own, this week</span>
-                      <span className="font-semibold">{ind && ind.total > 0 ? `${ind.independent_pct}%` : "–"}</span>
+                      <span className="font-semibold">{ind && ind.total > 0 ? `${ind.independent_pct}%` : "–"}{ind && ind.total > 0 && <span className="ml-1 text-xs font-normal text-muted">of {ind.total}{early ? " · early days" : ""}</span>}</span>
                     </div>
-                    <Progressbar value={ind?.independent_pct ?? 0} tone="good" />
+                    <Progressbar value={ind?.independent_pct ?? 0} tone={early ? "brand" : "good"} />
                   </div>
                   <dl className="grid grid-cols-2 gap-3 text-sm">
                     <div><dt className="text-muted">Reward</dt><dd className="font-semibold">{c.reward_minutes ? `${c.reward_minutes} min${c.reward_label ? ` · ${c.reward_label}` : ""}` : "None"}</dd></div>
                     <div><dt className="text-muted">Show the answer</dt><dd className="font-semibold">{c.answer_after_tries ? `After ${c.answer_after_tries} tries` : "Never"}</dd></div>
                   </dl>
-                  <div className="mt-auto flex gap-2">
-                    <Button variant="soft" className="flex-1" icon="eye" onClick={() => openProgress(c.id)}>Progress</Button>
-                    <Button variant="soft" className="flex-1" onClick={() => setRules(c)}>Rules</Button>
-                    <Button variant="soft" className="flex-1" onClick={() => setStreet(c)}>Street</Button>
-                    <Button variant="soft" className="flex-1" onClick={() => setFriends(c)}>Friends</Button>
+                  <div className="mt-auto grid grid-cols-2 gap-2">
+                    <Button variant="soft" className="w-full" icon="eye" onClick={() => openProgress(c.id)}>Progress</Button>
+                    <Button variant="soft" className="w-full" onClick={() => setRules(c)}>Rules</Button>
+                    <Button variant="soft" className="w-full" onClick={() => setStreet(c)}>Street</Button>
+                    <Button variant="soft" className="w-full" onClick={() => setFriends(c)}>Friends</Button>
                   </div>
                 </li>
               );
@@ -166,15 +168,19 @@ export function IndependenceBlock({ data }: { data: Independence }) {
   if (t.total === 0) return <p className="rounded-xl bg-paper p-4 text-sm text-muted">Nothing finished this week yet.</p>;
   const last = data.last_week.independent_pct;
   const delta = last === null ? null : (t.independent_pct ?? 0) - last;
+  const firm = data.enough_evidence;
+  const weeks = data.trend.filter((w) => w.total > 0);
   return (
     <div className="space-y-4">
+      <p className="text-[15px] leading-relaxed">{data.summary}</p>
       <div className="flex items-end justify-between gap-4">
-        <p className="text-5xl font-semibold tracking-tight">{t.independent_pct}<span className="text-2xl text-muted">%</span></p>
-        {delta !== null && (
+        <p className={`text-5xl font-semibold tracking-tight ${firm ? "" : "text-muted"}`}>{t.independent_pct}<span className="text-2xl text-muted">%</span></p>
+        {firm && delta !== null && (
           <Badge tone={delta > 0 ? "good" : delta < 0 ? "wrong" : "neutral"}>{delta > 0 ? `▲ ${delta} pts vs last week` : delta < 0 ? `▼ ${-delta} pts vs last week` : "Same as last week"}</Badge>
         )}
+        {!firm && <Badge tone="neutral">Early days · {t.total} of {data.min_evidence}</Badge>}
       </div>
-      <p className="-mt-2 text-sm text-muted">did the thinking themselves this week</p>
+      <p className="-mt-2 text-sm text-muted">got it on their own (first try or after fixing it themselves), this week</p>
       <div className="flex h-3 overflow-hidden rounded-full bg-[#eceef5]" role="img" aria-label="How the questions were finished">
         {PATH_STYLE.map((p) => t[p.key] > 0 && <div key={p.key} className={p.bar} style={{ width: `${(t[p.key] / t.total) * 100}%` }} />)}
       </div>
@@ -183,6 +189,33 @@ export function IndependenceBlock({ data }: { data: Independence }) {
           <li key={p.key} className="flex items-center gap-2"><span className={`size-2.5 rounded-full ${p.bar}`} /><span className="text-muted">{p.label}</span><b className="ml-auto">{t[p.key]}</b></li>
         ))}
       </ul>
+      {weeks.length > 1 && (
+        <div>
+          <p className="mb-1.5 text-sm font-semibold">The last four weeks</p>
+          <ul className="space-y-1 text-sm">
+            {data.trend.map((w) => (
+              <li key={w.week_start} className="flex items-center gap-3">
+                <span className="w-16 text-muted">{new Date(w.week_start).toLocaleDateString(undefined, { day: "numeric", month: "short" })}</span>
+                {w.total > 0 ? (
+                  <>
+                    <div className="h-2 flex-1 overflow-hidden rounded-full bg-[#eceef5]"><div className="h-full bg-good" style={{ width: `${w.independent_pct ?? 0}%` }} /></div>
+                    <span className="w-28 text-right text-muted">{w.independent_pct}% of {w.total} · {w.help_per_question} help/q</span>
+                  </>
+                ) : <span className="text-muted">no questions</span>}
+              </li>
+            ))}
+          </ul>
+          <p className="mt-1 text-xs text-muted">Fewer help rounds per question over the weeks is the goal.</p>
+        </div>
+      )}
+      {data.revision.length > 0 && (
+        <div className="rounded-xl bg-wrong-bg p-3.5 text-sm">
+          <p className="mb-1 font-semibold">Marked for revision (the answer was shown)</p>
+          <ul className="list-disc space-y-0.5 pl-5">
+            {data.revision.map((r, i) => <li key={i}>{r.subject ? `${r.subject}: ` : ""}{r.question}</li>)}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }
@@ -194,6 +227,37 @@ export function CoachBlock({ card }: { card: CoachCard }) {
       <p>{card.ask}</p>
       <p><b>Try at home:</b> {card.try_at_home}</p>
     </div>
+  );
+}
+
+const BAND: Record<string, { label: string; tone: "good" | "brand" | "check" | "neutral" }> = {
+  secure: { label: "Secure", tone: "good" }, building: { label: "Building", tone: "brand" }, "needs practice": { label: "Needs practice", tone: "check" }, new: { label: "Just started", tone: "neutral" },
+};
+
+/** Every topic the child has worked on, kept over the months: how secure it is and what is due for a second look. */
+function TopicsSoFar({ childId }: { childId: string }) {
+  const [rec, setRec] = useState<LearningRecord | null>(null);
+  useEffect(() => { learningRecord(childId).then(setRec).catch(() => setRec(null)); }, [childId]);
+  if (!rec || rec.topics.length === 0) return null;
+  return (
+    <section className="space-y-3">
+      <SectionTitle title="Topics so far" />
+      <p className="text-sm text-muted">{rec.totals.finished} questions finished across {rec.totals.topics} topic{rec.totals.topics === 1 ? "" : "s"}. {rec.totals.secure} secure{rec.totals.review_due ? `, ${rec.totals.review_due} due for a second look` : ""}.</p>
+      <ul className="pro-card divide-y divide-line">
+        {rec.topics.map((t) => (
+          <li key={t.subject + t.topic} className="flex items-start gap-3 p-4 text-sm">
+            <span className="min-w-0 flex-1">
+              <span className="block font-semibold capitalize">{t.topic} <span className="font-normal text-muted">· {t.subject}</span></span>
+              <span className="block text-muted">
+                {t.finished} done: {t.alone} on their own{t.after_help ? `, ${t.after_help} with help` : ""}{t.needed_revision ? `, ${t.needed_revision} to revise` : ""}
+                {t.review_due ? " · due for a second look" : ""}
+              </span>
+            </span>
+            <Badge tone={BAND[t.band].tone}>{BAND[t.band].label}</Badge>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -209,6 +273,7 @@ export function ProgressSheet({ data, onClose }: { data: ChildProgress | null; o
               {data.independence.coach.map((c) => <CoachBlock key={c.code} card={c} />)}
             </section>
           )}
+          <TopicsSoFar childId={data.child.id} />
           <section className="space-y-3">
             <SectionTitle title="Homework" />
             {data.homework.length === 0 && <p className="text-sm text-muted">No homework yet.</p>}

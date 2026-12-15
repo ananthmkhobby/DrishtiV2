@@ -13,6 +13,7 @@ app/ocr/practice_engine.py.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.ai_health import is_ai_down
 from app.models.practice_attempt import PracticeAttempt
 from app.models.practice_attempt_summary import PracticeAttemptSummary
 from app.models.practice_question import PracticeQuestion
@@ -1342,6 +1344,126 @@ async def prune_old_attempts_with_summary(
 # Main orchestrator — Gates A-H for one attempt
 # =============================================================================
 
+def _what_is_wrong(question: PracticeQuestion, step_text: str, validation: dict) -> str:
+    """A plain sentence for the pinpointer: what the checker found wrong in this line."""
+    bits = [f"The checker's verdict: {str(validation.get('reason_code') or validation.get('validation_status') or 'a mistake').replace('_', ' ')}"]
+    if validation.get("misconception_code"):
+        bits.append(f"likely misconception: {str(validation['misconception_code']).replace('_', ' ')}")
+    fa = question.final_answer
+    if fa:
+        bits.append(f"the correct final answer is {json.dumps(fa) if not isinstance(fa, str) else fa}")
+    bits.append(f"the question is: {question.text[:160]}")
+    return "; ".join(bits) + f". The child wrote: {step_text}"
+
+
+def _crop_matches(step_text: str, blind: list[str]) -> bool:
+    """Does a blind reading of a cropped line say what the step says? Digits and + x / signs for sums, letters otherwise."""
+    import difflib
+
+    want = practice_engine.math_skeleton(step_text)
+    got = "".join(practice_engine.math_skeleton(x) for x in blind)
+    if any(ch.isdigit() for ch in want):
+        return bool(got) and practice_engine._is_subsequence(want, got)
+    a = re.sub(r"[^a-z0-9]", "", step_text.lower())
+    c = re.sub(r"[^a-z0-9]", "", " ".join(blind).lower())
+    return bool(a) and difflib.SequenceMatcher(None, a, c).ratio() >= 0.6
+
+
+async def _ground_step(image_bgr, steps: list[dict], idx: int, api_key: str, model: str) -> list[float] | None:
+    """
+    The real box of one written line. The extraction call's own boxes are placeholders ([100,200,300,250]), which is why circles used to miss.
+    A labelled-cell look says roughly where the lines are, the pen strokes near there give tight candidate boxes, and each candidate is read
+    again on its own: the box is used only if what it holds is the step's text. If the cell look pointed at the wrong place, the rest of the page
+    is tried the same way, so a circle is never drawn on something that merely looks like a line.
+    """
+    text = steps[idx].get("text", "")
+    cells = None
+    for _ in range(2):    # the cell look sometimes comes back unusable; one more try is cheap
+        cells = await practice_engine.locate_lines(image_bgr, [x.get("text", "") for x in steps], api_key, model)
+        if cells:
+            break
+    pools: list[list[list[float]]] = []
+    if cells:
+        whole = [min(b[0] for b in cells), min(b[1] for b in cells), max(b[2] for b in cells), max(b[3] for b in cells)]
+        near = await asyncio.to_thread(practice_engine.ink_lines, image_bgr, whole)
+        cy = (cells[idx][1] + cells[idx][3]) / 2
+        pools.append(sorted(near, key=lambda r: abs((r[1] + r[3]) / 2 - cy)))
+    whole_page = await asyncio.to_thread(practice_engine.ink_lines, image_bgr, [0, 0, 1000, 1000], 0.0)
+    # Anywhere on the page: only boxes that could be a line of writing (wider than tall, not the whole picture), the biggest first.
+    h, w = image_bgr.shape[:2]
+    likely = [r for r in whole_page if (r[2] - r[0]) * w >= 1.2 * (r[3] - r[1]) * h and (r[3] - r[1]) < 150 and (r[2] - r[0]) > 25]
+    pools.append(sorted(likely, key=lambda r: -((r[2] - r[0]) * (r[3] - r[1]))))
+    tried: list[list[float]] = []
+    for pool in pools:
+        for box in pool:
+            if any(abs(box[0] - t[0]) < 5 and abs(box[1] - t[1]) < 5 for t in tried):
+                continue
+            tried.append(box)
+            if len(tried) > 8:
+                return None
+            crop = practice_engine.crop_step(image_bgr, box)
+            if crop is None:
+                continue
+            blind = await practice_engine.blind_page_read(crop, api_key, model)
+            if blind and _crop_matches(text, blind):
+                return box
+    return None
+
+
+async def _mark_mistake(image_bgr, step: dict, question: PracticeQuestion, validation: dict, api_key: str, model: str,
+                        steps: list[dict] | None = None, idx: int = 0, turned: dict | None = None) -> dict | None:
+    """Where on the photo the mistake is, or None. Never raises: marking is an extra, grading must not depend on it."""
+    import cv2
+
+    from app.ocr import error_mark
+
+    try:
+        # A circle is only useful on a level, upright photo, and a page photographed tilted or on its side is common: straighten it first.
+        straight = await practice_engine.straighten(image_bgr, [x.get("text", "") for x in (steps or [step])], api_key, model)
+        grounded = await _ground_step(straight, steps or [step], idx, api_key, model)
+        if grounded is None:
+            return None   # no verified line: no circle at all, never one drawn on a guess
+        if straight is not image_bgr:
+            image_bgr = straight
+            if turned is not None:
+                turned["image"] = straight    # the caller stores this version of the photo, so the circle lands on what the child sees
+        mark = await error_mark.pinpoint(image_bgr, grounded, step.get("text", ""), _what_is_wrong(question, step.get("text", ""), validation), api_key, model)
+        if mark is None:    # the circle could not be pinned to one word, but the line itself is known exactly
+            mark = {"box": [round(v, 1) for v in grounded], "kind": "line", "token": ""}
+        return mark
+    except Exception as exc:
+        logger.info("mistake marking failed: %s", exc)
+        return None
+
+
+async def _attach_mark(attempt_id: uuid.UUID, session_id: str, mark_task: asyncio.Task, turned: dict, step_index: int | None, steps: list[dict]) -> None:
+    """Wait for the circle, store the straightened photo it was drawn on, and add the circle to the finished attempt. Never raises."""
+    import cv2
+    from app.database import _get_session_factory
+
+    try:
+        mark = await asyncio.wait_for(mark_task, timeout=120)
+    except Exception as exc:
+        logger.info("mark for attempt %s not ready: %s", attempt_id, exc)
+        return
+    try:
+        if turned.get("image") is not None:
+            ok, buf = cv2.imencode(".jpg", turned["image"], [cv2.IMWRITE_JPEG_QUALITY, 92])
+            if ok:
+                await storage_service.save_practice_attempt_image(session_id, str(attempt_id), buf.tobytes())
+        if mark and step_index is not None and 0 <= step_index < len(steps):
+            async with _get_session_factory()() as db:
+                attempt = await db.get(PracticeAttempt, attempt_id)
+                if attempt is not None and attempt.recognized_steps:
+                    new_steps = [dict(x) for x in attempt.recognized_steps]
+                    if step_index < len(new_steps):
+                        new_steps[step_index]["mark"] = mark       # {"box": [x1,y1,x2,y2] in 0..1000 of the stored photo, "kind": exact|line, "token"}
+                        attempt.recognized_steps = new_steps
+                        await db.commit()
+    except Exception as exc:
+        logger.warning("could not attach the mark to attempt %s: %s", attempt_id, exc)
+
+
 async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAttempt:
     from app.config import get_settings
     import numpy as np
@@ -1517,6 +1639,13 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
         )
         latency["gate_bc_ms"] = round((_time.monotonic() - t0) * 1000, 1)
 
+        # The AI service itself is down (no credits, bad key, outage): say so, rather than blaming the child's handwriting.
+        if extraction.get("empty_reason") == "error" and is_ai_down(extraction.get("error")):
+            attempt.status = "failed"
+            attempt.error_message = "ai_resting"
+            await db.commit()
+            return attempt
+
         # The vision model's own bbox guess is frequently imprecise (spatial
         # grounding is a known weak point for these models, unlike reading
         # the text itself) — snap each one to the actual ink found nearby
@@ -1525,6 +1654,8 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
         for step in extraction["steps"]:
             if step.get("bbox"):
                 step["bbox"] = practice_engine.refine_bbox(image_bgr, step["bbox"])
+        # A second, blind reading of every step with numbers: the first one knew the question and may have written the answer it expected.
+        extraction = await practice_engine.verify_steps(image_bgr, extraction, settings.openai_api_key or "", model=settings.practice_vision_model)
 
     if extraction.get("overall_confidence", 0.0) < 0.4 or not extraction["steps"]:
         # Low confidence — never infer an error, ask for a clearer capture instead.
@@ -1615,9 +1746,15 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
 
     # A reply to guidance ("I don't know" again, to the follow-up question) looks like unchanged writing but is a NEW try: when the page
     # really changed (or the child asked to check) and the last result was guidance, it is never carried forward.
+    # Only a reply of the "I don't know" kind counts again when the page is unchanged. The same WRONG answer shown again (3 + 11, then 3 + 11)
+    # is not a new try: every tap of Check used to climb a hint level and reveal the answer within four taps, with nothing new written.
     replying = bool((attempt.latency_ms_breakdown or {}).get("fresh")) and bool(
-        prev_attempt and prev_attempt.hint_text and prev_attempt.student_state in ("stuck", "misconception"))
-    if prev_attempt and prev_attempt.recognized_steps and prev_attempt.status == "complete" and not replying:
+        prev_attempt and prev_attempt.hint_text and prev_attempt.student_state in ("stuck", "misconception")
+    ) and is_non_answer([x.get("text", "") for x in extraction["steps"]])
+    # An earlier look that never produced a verdict ("ambiguous": unreadable, or two readings disagreed) has nothing to carry forward: the same
+    # writing read properly this time must be graded, not given the old "no result".
+    if (prev_attempt and prev_attempt.recognized_steps and prev_attempt.status == "complete" and not replying
+            and prev_attempt.student_state != "ambiguous"):
         if _same_writing(_normalize(extraction["steps"]), _normalize(prev_attempt.recognized_steps)):
             attempt.validation_status = prev_attempt.validation_status
             # Keep what the result MEANT when it was "nothing to credit yet" or "I don't know": the screen words those differently
@@ -1779,6 +1916,15 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
     # rather than the whole "47+38=815"). Image-only: there's no photo to
     # re-target on the spoken-answer path. Best-effort — silently keeps
     # the step's existing (already refine_bbox'd) bbox on any failure.
+    mark_task = None
+    turned: dict = {}
+    mbad = attempt.error_step_index
+    if (settings.practice_mark_mistakes and input_type == "image" and tutored and mbad is not None and 0 <= mbad < len(extraction["steps"])
+            and extraction["steps"][mbad].get("bbox") and settings.openai_api_key):
+        # Started now and awaited after the tutor's reply, so circling the mistake adds no waiting of its own.
+        mark_task = asyncio.create_task(_mark_mistake(image_bgr, dict(extraction["steps"][mbad]), question, validation,
+                                                      settings.openai_api_key, settings.practice_vision_model,
+                                                      steps=[dict(x) for x in extraction["steps"]], idx=mbad, turned=turned))
     column_hint = validation.get("column_hint")
     if (
         column_hint and input_type == "image" and image_bgr is not None
@@ -1898,6 +2044,19 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
     attempt.status = "complete"
     await db.commit()
     await db.refresh(attempt)
+    if mark_task is not None:
+        # The circle takes many AI calls and must not hold the child's answer back (or the database): the result is saved now, and the circle
+        # is attached a little later by its own task. The screen already polls the attempt, so it appears when it is ready.
+        asyncio.create_task(_attach_mark(attempt.id, str(attempt.session_id), mark_task, turned, mbad, extraction["steps"]))
+    if attempt.student_state in ("solved", "revision") and station is not None and station.child_id:
+        try:                                    # the long-term record is an extra: grading never fails because of it
+            from app.services import learning_record
+
+            await learning_record.sync_question(db, station.child_id, station.id, attempt.question_id)
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            logger.info("learning record not updated: %s", exc)
     return attempt
 
 

@@ -12,6 +12,7 @@ import base64
 import hashlib
 import secrets
 import hmac
+import re
 import logging
 import time
 from collections import defaultdict
@@ -189,7 +190,8 @@ async def decide_sender(db, phone: str) -> tuple[bool, str]:
         parent.whatsapp_verified_at = datetime.now(timezone.utc)
         await db.commit()
     names = ", ".join(c for c in (await db.execute(select(Child.name).where(Child.parent_id == parent.id))).scalars())
-    return True, (f"Hi {parent.name}! You're all set. Drishti is ready for {names}." if first
+    return True, (f"Hi {parent.name}! You're all set. Drishti is ready for {names}. It builds independent thinkers: it asks before it tells, and each week "
+                  f"you'll see how much less help your child needed." if first
                   else f"Hi {parent.name}! Drishti is already set up for {names}. To add homework, forward the school's note, or send a line like "
                        f"\"Maths: chapter 5 fractions\" or \"Science: exercise 3 A, questions 1 to 5\".")
 
@@ -326,6 +328,10 @@ async def _homework_from_message(db, settings: Settings, parent: Teacher, form: 
     from app.routers import family
 
     raw = (form.get("Body") or "").strip()
+    from app import worksheet as ws_mod
+
+    if ws_mod.looks_like_request(raw):   # "make a worksheet for Science chapter 2": written in the background, we say so now
+        return await _worksheet_from_message(db, settings, parent, form, raw)
     media = await _fetch_media(settings, form)
     if media:
         data, _ctype = media
@@ -360,6 +366,38 @@ async def _homework_from_message(db, settings: Settings, parent: Teacher, form: 
     await family._create_homework(db, parent.id, body)
     return (f"Added \"{title}\" ({subject}, {len(questions)} questions) for {who}"
             + (f", due {due.strftime('%a %d %b')}" if due else "") + ". It's on the tablet now.")
+
+
+async def _worksheet_from_message(db, settings: Settings, parent: Teacher, form: dict[str, str], raw: str) -> str:
+    """A worksheet request: from the named chapter of an uploaded book, or (with a photo or PDF attached) modelled on that paper."""
+    from app import worksheet as ws_mod
+    from app.routers import family
+    from app.whatsapp_out import send_whatsapp
+
+    kids = await ws_mod.kids_of(db, parent.id)
+    req = ws_mod.parse_request(raw, [k.name for k in kids])
+
+    async def tell(ws) -> None:
+        if ws.status == "ready":
+            await send_whatsapp(settings, parent.phone, f"Your worksheet is ready: \"{ws.title}\", {ws.question_count} questions with answers. "
+                                "Open the parent area, Books, Worksheets to read it or print it.")
+        else:
+            await send_whatsapp(settings, parent.phone, f"I couldn't finish that worksheet. {ws.error or ''} Try again in a minute.")
+
+    media = await _fetch_media(settings, form)
+    if media:
+        async def scan(b: bytes) -> str:
+            return (await family._scan_photo(b, settings)).text
+
+        ws = await ws_mod.start_model(db, settings, parent.id, [media], scan, req.subject, kids[0].grade if len(kids) == 1 and kids[0].grade else "",
+                                      req.count if _COUNT_GIVEN.search(raw) else None, "Practice paper", kids[0].id if len(kids) == 1 else None, tell)
+        return "Got your sample paper. I'm writing a similar one with different questions. I'll message you when it's ready, usually within a minute."
+    ws = await ws_mod.start_chapter(db, settings, parent.id, req, None, tell)
+    return (f"Writing {req.count} questions for {ws.chapter or 'that chapter'} ({ws.subject}): objective, written, reasoning and application, "
+            "each tagged with its Bloom's level. I'll message you when it's ready, usually within a minute.")
+
+
+_COUNT_GIVEN = re.compile(r"\d{1,2}\s*(?:questions?|qs?\b)", re.IGNORECASE)
 
 
 class WhatsAppLoginIn(BaseModel):

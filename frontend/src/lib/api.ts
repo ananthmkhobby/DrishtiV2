@@ -102,8 +102,16 @@ export interface KidHomework {
   status: "new" | "in_progress" | "done";
 }
 
+/** Where the mistake is on the graded photo: the box is 0..1000 of the photo as it was graded (upright, straightened, cropped). */
+export interface MistakeMark {
+  box: [number, number, number, number];
+  kind: "exact" | "line";
+  token?: string;
+}
+
 export interface Step {
   text?: string;
+  mark?: MistakeMark;
   [k: string]: unknown;
 }
 
@@ -113,6 +121,7 @@ export interface Attempt {
   status: "processing" | "complete" | "failed" | string;
   capture_quality_status: string | null;
   capture_quality_reason: string | null;
+  error_message?: string | null;
   recognized_steps: Step[] | null;
   error_step_index: number | null;
   student_state: string | null;
@@ -162,8 +171,8 @@ export interface ChildProgress {
 
 // ── Kid (device token -> station token) ──────────────────────────────────────
 
-export const linkTablet = (code: string) =>
-  request<{ access_token: string }>(null, "/auth/link", json({ code }));
+export const linkTablet = (code: string, label?: string) =>
+  request<{ access_token: string }>(null, "/auth/link", json({ code, ...(label ? { label } : {}) }));
 
 export const listChildren = (kind: "device" | "guardian" = "device") => request<Child[]>(kind, "/children");
 
@@ -195,6 +204,14 @@ export function uploadAttempt(stationId: string, jpeg: Blob, fresh = false): Pro
 }
 
 export const getAttempt = (id: string) => request<Attempt>("station", `/practice-attempts/${id}`);
+
+/** The photo as it was graded, as a blob URL (caller revokes it). The marks on a step are positions on THIS picture. */
+export async function attemptPhotoUrl(id: string): Promise<string> {
+  const token = getToken("station");
+  const res = await fetch(`${BASE}/practice-attempts/${id}/photo`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  if (!res.ok) throw new ApiError(res.status, "PHOTO", "No photo");
+  return URL.createObjectURL(await res.blob());
+}
 export const skipExplanation = (id: string) =>
   request<Attempt>("station", `/practice-attempts/${id}/skip-explanation`, { method: "POST" });
 
@@ -242,9 +259,29 @@ export interface Independence {
   this_week: Paths;
   last_week: Paths;
   coach: CoachCard[];
+  help_rounds: number;
+  enough_evidence: boolean;
+  min_evidence: number;
+  summary: string;
+  trend: { week_start: string; total: number; independent_pct: number | null; help_per_question: number | null }[];
+  revision: { when: string; subject: string | null; question: string }[];
 }
+export interface TopicRecord {
+  subject: string; topic: string; band: "new" | "needs practice" | "building" | "secure"; finished: number; alone: number; after_help: number;
+  needed_revision: number; streak: number; first_month: string | null; last_seen: string | null; days_since: number | null; review_due: boolean;
+}
+export interface LearningRecord {
+  child: string; topics: TopicRecord[]; months: { month: string; finished: number; alone: number; answer_shown: number }[];
+  totals: { topics: number; finished: number; secure: number; needs_practice: number; review_due: number };
+}
+export const learningRecord = (childId: string) => request<LearningRecord>("guardian", `/children/${childId}/learning-record`);
 export const independence = (childId: string) => request<Independence>("guardian", `/children/${childId}/independence`);
 export const tonight = () => request<{ children: Tonight[] }>("guardian", "/family/tonight");
+export interface LinkedDevice { id: string; label: string; description: string | null; created_at: string; last_seen_at: string | null }
+export const listDevices = () => request<LinkedDevice[]>("guardian", "/family/devices");
+export const renameDevice = (id: string, label: string) => request<LinkedDevice>("guardian", `/family/devices/${id}`, { method: "PATCH", body: JSON.stringify({ label }) });
+export const removeDevice = (id: string) => request<void>("guardian", `/family/devices/${id}`, { method: "DELETE" });
+export const signOutAllDevices = () => request<void>("guardian", "/family/devices/sign-out-all", { method: "POST" });
 export const familyLinkCode = () => request<{ code: string; expires_at: string }>("guardian", "/family/link-code", { method: "POST" });
 
 // ── Current station (the homework a child just started) ──────────────────────
@@ -292,6 +329,23 @@ export const explainAnswer = (stationId: string, previous: string[]) =>
   request<{ text: string; level: number }>("station", `/practice-stations/${stationId}/explain`, json({ previous }));
 export const revealAnswer = (stationId: string) =>
   request<{ answer: string; steps: string[] }>("station", `/practice-stations/${stationId}/reveal`, { method: "POST" });
+
+// ── Connect: show the question on a bigger screen (a TV or laptop browser) ────
+export interface DisplayStatus { claimed: boolean; connected: boolean; receiver_age_s: number | null }
+export const displayStatus = (stationId: string) => request<DisplayStatus>("station", `/practice-stations/${stationId}/display`);
+export type NearbyScreen = { id: string; label: string; expires_in: number };
+/** Pass the 6-digit code shown on the screen, or the id of a screen picked from the "near you" list. */
+export const displayClaim = (stationId: string, how: { code: string } | { receiver_id: string }) =>
+  request<{ connected: boolean }>("station", `/practice-stations/${stationId}/display/claim`, json(how));
+export const displayNearby = (stationId: string) =>
+  request<{ screens: NearbyScreen[]; elsewhere?: boolean }>("station", `/practice-stations/${stationId}/display/nearby`);
+export const displayPublish = (stationId: string, type: string, payload: Record<string, unknown>) =>
+  request<{ seq: number }>("station", `/practice-stations/${stationId}/display/events`, json({ type, payload }));
+export const displayPing = (stationId: string) => request<{ ok: boolean }>("station", `/practice-stations/${stationId}/display/ping`, { method: "POST" });
+/** `token` is for leaving the page: "Stop for now" clears the saved station token before this runs, so the caller passes the one it kept. */
+export const displayDisconnect = (stationId: string, token?: string | null) =>
+  request<{ connected: boolean }>(token ? null : "station", `/practice-stations/${stationId}/display/disconnect`,
+    { method: "POST", keepalive: true, headers: token ? { Authorization: `Bearer ${token}` } : undefined });
 
 export const updateChild = (id: string, body: { reward_minutes?: number; reward_label?: string; answer_after_tries?: number; interests?: string[]; city?: string; area?: string; school_code?: string; multiplayer_ok?: boolean }) =>
   request<Child>("guardian", `/children/${id}`, { method: "PATCH", body: JSON.stringify(body) });
@@ -391,6 +445,25 @@ export function uploadTextbook(fields: { title: string; subject: string; grade: 
   return request<Textbook>("guardian", "/textbooks", { method: "POST", body: f });
 }
 export const deleteTextbook = (id: string) => request<void>("guardian", `/textbooks/${id}`, { method: "DELETE" });
+// ── Worksheets: the AI writes them from a chapter of an uploaded book, or from a model paper the parent uploads ──
+export interface WorksheetQuestion { n: number; type: "objective" | "subjective" | "reasoning" | "application"; section: string; text: string; options: string[]; answer: string; marks: number; bloom: string; skills: string[] }
+export interface Worksheet {
+  id: string; title: string; subject: string; grade: string; chapter: string | null; source: "chapter" | "model_paper"; status: "making" | "ready" | "failed";
+  error: string | null; question_count: number; child_id: string | null; created_at: string; mix?: Record<string, number>; questions?: WorksheetQuestion[];
+}
+export const listWorksheets = () => request<Worksheet[]>("guardian", "/worksheets");
+export const getWorksheet = (id: string) => request<Worksheet>("guardian", `/worksheets/${id}`);
+export const deleteWorksheet = (id: string) => request<void>("guardian", `/worksheets/${id}`, { method: "DELETE" });
+export const makeWorksheet = (b: { subject?: string; chapter?: string; count?: number; child_id?: string; query?: string }) =>
+  request<Worksheet>("guardian", "/worksheets/chapter", { method: "POST", body: JSON.stringify(b) });
+export function makeWorksheetFromModel(fields: { files: File[]; subject: string; grade: string; count?: number; childId: string }) {
+  const f = new FormData();
+  fields.files.forEach((x) => f.append("files", x));
+  f.set("subject", fields.subject); f.set("grade", fields.grade);
+  if (fields.count) f.set("count", String(fields.count));
+  if (fields.childId) f.set("child_id", fields.childId);
+  return request<Worksheet>("guardian", "/worksheets/model", { method: "POST", body: f });
+}
 /** The PDF needs the login header, so fetch it and hand back a temporary address the browser can show. */
 export async function textbookUrl(kind: "guardian" | "device", id: string): Promise<string> {
   const res = await fetch(`${BASE}/textbooks/${id}/file`, { headers: { Authorization: `Bearer ${getToken(kind) ?? ""}` } });

@@ -588,3 +588,35 @@ async def test_a_spoken_reply_is_judged_and_a_correct_one_finishes_the_question(
     assert r2["student_state"] == "solved" and "cannot rust" in r2["hint_text"]
     assert "WHAT YOU ALREADY SAID (oldest first):\n- Good try." in seen[1]            # the second answer was judged knowing the first exchange
     app.dependency_overrides.pop(get_settings, None)
+
+
+@pytest.mark.asyncio
+async def test_independence_report_counts_handover_help_and_gates_evidence(client: AsyncClient, db: AsyncSession):
+    P, kid, st, qs, S = await _four_question_world(client, db)
+    db.add_all([
+        _att(st, qs[0], "solved"),                                                                    # alone
+        _att(st, qs[1], "stuck", hint_level=1), _att(st, qs[1], "stuck", hint_level=2), _att(st, qs[1], "solved"),  # two help rounds, then solved
+        _att(st, qs[2], "stuck", hint_level=1), _att(st, qs[2], "revision", hint_level=5),            # handed over: never opened with /reveal
+        _att(st, qs[2], "stuck", hint_level=1, validation_reason_code="no_new_work_since_last_capture"),  # a page seen again is not help
+    ])
+    await db.commit()
+    r = (await client.get(f"{V1}/children/{kid['id']}/independence", headers=P)).json()
+    # the hand-over counts as the answer being shown even though /reveal was never called
+    assert r["this_week"] == {"alone": 1, "self_fixed": 0, "after_hint": 1, "answer_shown": 1, "total": 3, "independent_pct": 33}
+    assert r["help_rounds"] == 3                                    # 2 on q1 + 1 on q2; the hand-over (round 5) and the repeat page are not help rounds
+    assert r["enough_evidence"] is False and r["min_evidence"] == 8
+    assert "got 1 of 3 questions on their own" in r["summary"] and "early days" in r["summary"] and "marked for revision" in r["summary"]
+    assert "cannot see help from a person" in r["summary"]
+    assert [x["question"] for x in r["revision"]] == ["Q2"]
+    assert len(r["trend"]) == 4 and r["trend"][-1]["total"] == 3 and r["trend"][-1]["help_per_question"] == 1.0
+    assert all(t["total"] == 0 and t["independent_pct"] is None for t in r["trend"][:3])
+
+
+@pytest.mark.asyncio
+async def test_independence_summary_firms_up_with_enough_questions(client: AsyncClient, db: AsyncSession):
+    from app.routers.family import _summary
+    t = {"alone": 5, "self_fixed": 1, "after_hint": 2, "answer_shown": 0, "total": 8, "independent_pct": 75}
+    last = {"alone": 2, "self_fixed": 1, "after_hint": 1, "answer_shown": 0, "total": 4, "independent_pct": 75}
+    s = _summary("Meera", t, last, 3)
+    assert "got 6 of 8 questions on their own (last week 3 of 4)" in s and "A hint was needed on 2" in s and "early days" not in s
+    assert "rests on 8 questions" in s

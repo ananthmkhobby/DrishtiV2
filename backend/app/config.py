@@ -96,6 +96,8 @@ class Settings(BaseSettings):
     # short side, so small handwriting on a whole page loses detail; the halves keep it. Costs about 3x the image
     # tokens of a read. Turn off to save money once evals show it is not needed.
     practice_vision_zoom: bool = True
+    # Circle the exact wrong number or sign on the child's photo (two extra vision calls per mistake; run beside the tutor reply).
+    practice_mark_mistakes: bool = True
     # Read-aloud for the lamp (POST /practice-stations/{id}/speech).
     practice_tts_model: str = "gpt-4o-mini-tts"
     practice_tts_voice: str = "nova"
@@ -129,6 +131,7 @@ class Settings(BaseSettings):
     # ── Used by the street (rides, quests, races, duels, market) ported from the ACI project ───────────────
     redis_url: str = "redis://localhost:6379/0"
     rate_limit_redis: bool = False  # share rate-limit counters between instances through REDIS_URL
+    display_nearby: bool = True  # let a phone list second screens on its own network (needs trustworthy addresses: see TRUSTED_PROXY_HOPS)
     trusted_proxy_hops: int = 0  # reverse proxies in front; only then is X-Forwarded-For believed
     # A tiny in-process cache for reads many children ask for at once (a showdown's team bar, the street fair meter). Off = always exact.
     ttl_cache: bool = True
@@ -166,6 +169,8 @@ class Settings(BaseSettings):
     twilio_webhook_url: str = ""
     # Needed only to download PHOTOS a parent sends (Twilio keeps them behind your account login). Text homework works without it.
     twilio_account_sid: str = ""
+    # The number replies are sent from when we message first (for example "your worksheet is ready"). The sandbox number by default.
+    twilio_whatsapp_from: str = "whatsapp:+14155238886"
 
     @property
     def is_development(self) -> bool:

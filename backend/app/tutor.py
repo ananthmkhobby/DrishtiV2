@@ -38,7 +38,9 @@ the idea, what the child wrote (read by a camera, so it may contain small misrea
 
 Your reply has three parts:
 1. "understood": one short sentence saying what the child seems to have written or meant, so they feel heard
-   ("You wrote that a balanced equation has the same atoms on both sides, which is a good start."). If they wrote nothing useful or said
+   ("You wrote that a balanced equation has the same atoms on both sides, which is a good start."). When you mention a number, sign or
+   formula they wrote, copy it EXACTLY as it appears in THE CHILD WROTE: never compute, correct or invent a number. If unsure, describe
+   it without numbers. If they wrote nothing useful or said
    they do not know, say that is fine and name what they should start from. Never say they are wrong harshly.
 2. "teach": 1 to 3 short sentences of explanation, in the textbook's own idea and words made simpler, for the child's grade.
 3. "ask": ONE guiding question that leads them one small step further.
@@ -49,6 +51,13 @@ Never repeat an earlier reply; use new words or a new example. Plain text, no li
    "teach" should briefly confirm the answer. When unsure, say "partial".
 
 Output ONLY JSON: {"understood": "...", "teach": "...", "ask": "...", "verdict": "correct|partial|not_yet"}"""
+
+
+def _grounded(sentence: str, written: str) -> bool:
+    """Every number in a sentence that claims to quote the child must be one the child actually wrote."""
+    import re
+    seen = set(re.findall(r"\d+(?:\.\d+)?", written))
+    return all(n in seen for n in re.findall(r"\d+(?:\.\d+)?", sentence))
 
 
 def is_help_attempt(a: PracticeAttempt) -> bool:
@@ -103,6 +112,9 @@ async def respond(db, attempt: PracticeAttempt, question: PracticeQuestion, writ
                          "ask only for the next piece. Be warm: not knowing twice is normal.")
             data = await _call_generate_llm(_SYSTEM, user, api_key, 40)
             parts = [str(data.get(k) or "").strip() for k in ("understood", "teach", "ask")] if isinstance(data, dict) else []
+            if parts and not spoken and parts[0] and not _grounded(parts[0], written):
+                # The model misquoted the child (e.g. "= 28" when the page says "= 26"): say it plainly from what was read instead.
+                parts[0] = f"You wrote: {written.strip()[:80]}." if written.strip() else ""
             if spoken and isinstance(data, dict) and data.get("verdict") == "correct" and parts and (parts[0] or parts[1]):
                 # They said it: the question is done. (The guardian sees it was reached with guidance, as with any hinted solve.)
                 attempt.student_state, attempt.validation_status, attempt.validation_reason_code = "solved", "solved", "spoken_answer_correct"

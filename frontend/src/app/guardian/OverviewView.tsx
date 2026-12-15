@@ -2,7 +2,7 @@
 import { Avatar } from "@/components/Avatar";
 import { Badge, Button, Empty, Icon, SectionTitle, Skeleton, dueInfo } from "./ui";
 import { CoachBlock } from "./ChildrenView";
-import { greeting, type Family } from "./shared";
+import { dayPart, greeting, type Family } from "./shared";
 
 const LEVEL = {
   ok: { tone: "good", label: "All good" },
@@ -23,10 +23,10 @@ export function OverviewView({ family, openProgress, go }: { family: Family; ope
       <section className="pro-hero relative overflow-hidden rounded-3xl p-6 text-white shadow-[0_20px_40px_-20px_rgba(36,26,122,0.6)] sm:p-8">
         <div className="pointer-events-none absolute -top-16 -right-10 size-64 rounded-full bg-white/10 blur-2xl" aria-hidden />
         <p className="text-sm font-medium text-white/70">{new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}</p>
-        <h1 className="mt-1 text-3xl leading-tight font-semibold tracking-tight sm:text-4xl">{greeting()}{names.length ? `, ${names.length === 1 ? "here is " + names[0] + "'s" : "here is your family's"} evening` : ""}</h1>
+        <h1 className="mt-1 text-3xl leading-tight font-semibold tracking-tight sm:text-4xl">{greeting()}{names.length ? `, here is ${names.length === 1 ? names[0] + "'s" : "your family's"} ${dayPart()}` : ""}</h1>
         <p className="mt-2 max-w-lg text-[15px] text-white/75">
           {!loaded ? "Checking in…" : children.length === 0 ? "Add a child to get started."
-            : open.length === 0 ? "Nothing is waiting. A calm evening."
+            : open.length === 0 ? `Nothing is waiting. A calm ${dayPart()}.`
             : `${open.length} piece${open.length === 1 ? "" : "s"} of homework still open${soon.length ? `, ${soon.length} due soon` : ""}.`}
         </p>
         <div className="mt-6 flex flex-wrap gap-3">

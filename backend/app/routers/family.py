@@ -24,6 +24,7 @@ from app.dependencies import (
 )
 from app.exceptions import ACIError
 from app.models.child import Child
+from app.models.device import Device
 from app.models.misconception import Misconception
 from app.models.practice_attempt import PracticeAttempt
 from app.models.practice_attempt_summary import PracticeAttemptSummary
@@ -268,6 +269,65 @@ async def create_link_code(db: DB, tid: CurrentGuardian):
     guardian.link_code_expires_at = expires
     await db.commit()
     return LinkCodeOut(code=code, expires_at=expires.isoformat())
+
+
+class DeviceOut(BaseModel):
+    id: uuid.UUID
+    label: str
+    description: str | None
+    created_at: str
+    last_seen_at: str | None
+
+
+class DeviceRename(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+
+
+def _device_out(d: Device) -> DeviceOut:
+    return DeviceOut(id=d.id, label=d.label, description=d.description, created_at=_utc(d.created_at).isoformat(),
+                     last_seen_at=_utc(d.last_seen_at).isoformat() if d.last_seen_at else None)
+
+
+async def _own_device(db, tid: uuid.UUID, device_id: uuid.UUID) -> Device:
+    d = await db.get(Device, device_id)
+    if d is None or d.family_id != tid or d.revoked_at is not None:
+        raise ACIError("DEVICE_NOT_FOUND", "That tablet was not found.", 404)
+    return d
+
+
+@router.get("/family/devices", response_model=list[DeviceOut])
+async def list_devices(db: DB, tid: CurrentGuardian):
+    """The tablets and phones linked to this family, newest first. Removing one cuts it off at once."""
+    rows = (await db.execute(select(Device).where(Device.family_id == tid, Device.revoked_at.is_(None)).order_by(Device.created_at.desc()))).scalars().all()
+    return [_device_out(d) for d in rows]
+
+
+@router.patch("/family/devices/{device_id}", response_model=DeviceOut)
+async def rename_device(device_id: uuid.UUID, body: DeviceRename, db: DB, tid: CurrentGuardian):
+    d = await _own_device(db, tid, device_id)
+    d.label = body.label.strip()
+    await db.commit()
+    return _device_out(d)
+
+
+@router.delete("/family/devices/{device_id}", status_code=204)
+async def remove_device(device_id: uuid.UUID, db: DB, tid: CurrentGuardian):
+    d = await _own_device(db, tid, device_id)
+    d.revoked_at = datetime.now(timezone.utc)
+    await db.commit()
+
+
+@router.post("/family/devices/sign-out-all", status_code=204)
+async def sign_out_all_devices(db: DB, tid: CurrentGuardian):
+    """Every tablet token issued so far stops working, including tablets linked before devices were listed. Tablets link again with a new code."""
+    guardian = await db.get(Teacher, tid)
+    if guardian is None:
+        raise ACIError("ACCOUNT_NOT_FOUND", "Account not found", 404)
+    now = datetime.now(timezone.utc)
+    guardian.devices_valid_after = now
+    for d in (await db.execute(select(Device).where(Device.family_id == tid, Device.revoked_at.is_(None)))).scalars().all():
+        d.revoked_at = now
+    await db.commit()
 
 
 @router.post("/children", status_code=201, response_model=ChildOut)
@@ -586,36 +646,75 @@ async def _child_attempts(db, child_id: uuid.UUID) -> list[PracticeAttempt]:
     )).scalars().all())
 
 
-def _finished(attempts: list[PracticeAttempt]) -> list[tuple[datetime, str]]:
-    """One (when, path) per question the child finished. How they got there:
-    alone (no mistakes) / self_fixed (mistakes, no hint) / after_hint / answer_shown."""
+MIN_EVIDENCE = 8          # questions in a week before we say anything firm about independence
+TREND_WEEKS = 4
+
+
+def _help_rounds(prior: list[PracticeAttempt]) -> int:
+    """How many times help was given on the way to finishing (a guided round or a graded hint). A page seen again with no new work is not help."""
+    from app.tutor import CARRIED
+    return sum(1 for x in prior if 1 <= (x.hint_level or 0) <= 4 and x.validation_reason_code != CARRIED)
+
+
+def _finished(attempts: list[PracticeAttempt]) -> list[tuple[datetime, str, int, tuple]]:
+    """One (when, path, help rounds, (station, question)) per question the child finished. How they got there:
+    alone (no mistakes) / self_fixed (mistakes, no hint) / after_hint / answer_shown. A question the tutor handed the answer over for
+    ("revision") counts as answer_shown straight away, whether or not the answer has been opened yet."""
     groups: dict[tuple, list[PracticeAttempt]] = defaultdict(list)
     for a in attempts:
         groups[(a.station_id, a.question_id)].append(a)
     out = []
-    for g in groups.values():
+    for key, g in groups.items():
         prior: list[PracticeAttempt] = []
         for a in g:
-            if a.student_state == "revealed":
-                out.append((_utc(a.created_at), "answer_shown"))
+            if a.student_state in ("revealed", "revision"):
+                out.append((_utc(a.created_at), "answer_shown", _help_rounds(prior), key))
                 break
             if a.student_state == "solved":
                 hinted = any((x.hint_level or 0) >= 1 for x in prior)
                 mistakes = any(x.student_state in _MISTAKE_STATES for x in prior)
-                out.append((_utc(a.created_at), "after_hint" if hinted else "self_fixed" if mistakes else "alone"))
+                out.append((_utc(a.created_at), "after_hint" if hinted else "self_fixed" if mistakes else "alone", _help_rounds(prior), key))
                 break
             prior.append(a)
     return out
 
 
-def _tally(finished: list[tuple[datetime, str]], lo: datetime, hi: datetime) -> dict:
+def _tally(finished: list[tuple], lo: datetime, hi: datetime) -> dict:
     counts = {k: 0 for k in PATHS}
-    for when, path in finished:
+    for when, path, *_ in finished:
         if lo <= when < hi:
             counts[path] += 1
     total = sum(counts.values())
     return {**counts, "total": total,
             "independent_pct": round(100 * (counts["alone"] + counts["self_fixed"]) / total) if total else None}
+
+
+def _helps(finished: list[tuple], lo: datetime, hi: datetime) -> int:
+    return sum(h for when, _, h, _k in finished if lo <= when < hi)
+
+
+def _summary(name: str, t: dict, last: dict, helps: int) -> str:
+    """Plain sentences with the numbers behind them: never a score, a rank or a label."""
+    if t["total"] == 0:
+        return f"{name} has not finished a question this week."
+    own = t["alone"] + t["self_fixed"]
+    s = f"This week {name} got {own} of {t['total']} questions on their own"
+    s += f" (last week {last['alone'] + last['self_fixed']} of {last['total']})." if last["total"] else "."
+    bits = []
+    if t["after_hint"]:
+        bits.append(f"a hint was needed on {t['after_hint']}")
+    if t["answer_shown"]:
+        bits.append(f"the answer was shown on {t['answer_shown']}, which {'is' if t['answer_shown'] == 1 else 'are'} marked for revision")
+    if bits:
+        s += " " + bits[0][0].upper() + bits[0][1:] + ("".join(", and " + b if i == len(bits) - 2 else ", " + b for i, b in enumerate(bits[1:])) if len(bits) > 1 else "") + "."
+    if helps:
+        s += f" Drishti gave {helps} help round{'s' if helps != 1 else ''} in all."
+    if t["total"] < MIN_EVIDENCE:
+        s += f" It is early days: this rests on only {t['total']} question{'s' if t['total'] != 1 else ''}, so treat it as a first look."
+    else:
+        s += f" This rests on {t['total']} questions and will keep changing as {name} does more."
+    s += " This counts help from Drishti only; it cannot see help from a person."
+    return s
 
 
 async def _cards(db, codes: list[str]) -> list[dict]:
@@ -626,6 +725,17 @@ async def _cards(db, codes: list[str]) -> list[dict]:
         m = lib.get(code)
         out.append({"code": code, "title": m.title if m else code, "what": m.description if m else "", "ask": ask, "try_at_home": home})
     return out
+
+
+@router.get("/children/{child_id}/learning-record")
+async def learning_record_of(child_id: uuid.UUID, db: DB, p: AnyPrincipal, _: CurrentGuardian):
+    """What this child has covered so far, how secure each topic is, and what is due for a second look. Built from a history that is kept for years."""
+    from app.services import learning_record
+
+    child = await _child_for(db, child_id, p)
+    out = await learning_record.record(db, child.id)
+    await db.commit()
+    return {"child": child.name, **out}
 
 
 @router.get("/children/{child_id}/independence")
@@ -642,6 +752,18 @@ async def independence(child_id: uuid.UUID, db: DB, p: AnyPrincipal, _: CurrentG
     done = _finished(attempts)
     this_week = _tally(done, now - week, now + timedelta(minutes=1))
     last_week = _tally(done, now - 2 * week, now - week)
+    helps = _helps(done, now - week, now + timedelta(minutes=1))
+    name = child.name.split()[0] if child.name else "Your child"
+    trend = []
+    for i in range(TREND_WEEKS - 1, -1, -1):
+        lo, hi = now - (i + 1) * week, (now + timedelta(minutes=1)) if i == 0 else now - i * week
+        t = _tally(done, lo, hi)
+        trend.append({"week_start": lo.date().isoformat(), "total": t["total"], "independent_pct": t["independent_pct"],
+                      "help_per_question": round(_helps(done, lo, hi) / t["total"], 1) if t["total"] else None})
+    shown = sorted((d for d in done if d[1] == "answer_shown"), key=lambda d: d[0], reverse=True)[:5]
+    texts = {q.id: q for q in (await db.execute(select(PracticeQuestion).where(PracticeQuestion.id.in_([d[3][1] for d in shown] or [uuid.uuid4()])))).scalars()}
+    revision = [{"when": d[0].isoformat(), "subject": getattr(texts.get(d[3][1]), "subject", None),
+                 "question": (texts[d[3][1]].text[:120] if d[3][1] in texts else "")} for d in shown]
     # mistakes that keep coming back: distinct questions where the same named misconception showed up, last 14 days
     seen: dict[str, set] = defaultdict(set)
     for a in attempts:
@@ -651,7 +773,9 @@ async def independence(child_id: uuid.UUID, db: DB, p: AnyPrincipal, _: CurrentG
     cards = await _cards(db, top)
     for c in cards:
         c["times"] = len(seen[c["code"]])
-    return {"child": _child_out(child).model_dump(mode="json"), "this_week": this_week, "last_week": last_week, "coach": cards}
+    return {"child": _child_out(child).model_dump(mode="json"), "this_week": this_week, "last_week": last_week, "coach": cards,
+            "help_rounds": helps, "enough_evidence": this_week["total"] >= MIN_EVIDENCE, "min_evidence": MIN_EVIDENCE,
+            "summary": _summary(name, this_week, last_week, helps), "trend": trend, "revision": revision}
 
 
 async def _open_mistake_card(db, child_id: uuid.UUID) -> dict | None:

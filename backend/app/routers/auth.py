@@ -7,12 +7,13 @@ alphabet, single-use, 15 min, only its sha256 stored), so guessing one is not pr
 """
 from datetime import datetime, timezone
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.dependencies import DB
 from app.exceptions import ACIError
+from app.models.device import Device
 from app.models.teacher import Teacher
 from app.security import (
     create_device_token,
@@ -24,6 +25,14 @@ from app.security import (
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
 
+def describe_client(user_agent: str) -> str | None:
+    """A short, human description of the browser ("iPad, Safari") so a parent can tell their devices apart. Not stored as an identifier."""
+    ua = user_agent or ""
+    device = next((n for k, n in (("iPad", "iPad"), ("iPhone", "iPhone"), ("Android", "Android"), ("Macintosh", "Mac"), ("Windows", "Windows PC"), ("Linux", "Linux")) if k in ua), None)
+    browser = next((n for k, n in (("Edg/", "Edge"), ("Firefox", "Firefox"), ("Chrome", "Chrome"), ("Safari", "Safari")) if k in ua), None)
+    return ", ".join(x for x in (device, browser) if x) or None
+
+
 class LoginRequest(BaseModel):
     email: str = Field(max_length=255)
     password: str = Field(max_length=200)
@@ -31,6 +40,7 @@ class LoginRequest(BaseModel):
 
 class LinkRequest(BaseModel):
     code: str = Field(min_length=4, max_length=16)
+    label: str | None = Field(None, max_length=80)      # "Living room tablet"; the parent can rename it later
 
 
 class TokenResponse(BaseModel):
@@ -52,7 +62,7 @@ async def login(body: LoginRequest, db: DB):
 
 
 @router.post("/link", response_model=TokenResponse)
-async def link_tablet(body: LinkRequest, db: DB):
+async def link_tablet(body: LinkRequest, db: DB, request: Request):
     """A tablet exchanges the guardian's one-time code for a family-tablet token."""
     guardian = (
         await db.execute(select(Teacher).where(Teacher.link_code_hash == hash_link_code(body.code)))
@@ -64,5 +74,8 @@ async def link_tablet(body: LinkRequest, db: DB):
         raise ACIError("INVALID_LINK_CODE", "That code is wrong or has expired", 401)
     guardian.link_code_hash = None  # single use
     guardian.link_code_expires_at = None
+    device = Device(family_id=guardian.id, label=(body.label or "").strip() or "Tablet",
+                    description=describe_client(request.headers.get("user-agent", "")), last_seen_at=datetime.now(timezone.utc))
+    db.add(device)
     await db.commit()
-    return TokenResponse(access_token=create_device_token(guardian.id))
+    return TokenResponse(access_token=create_device_token(guardian.id, device.id))

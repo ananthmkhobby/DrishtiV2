@@ -1,4 +1,5 @@
 "use client";
+import { MarkedPhoto } from "@/components/MarkedPhoto";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getStationId, getToken, revealAnswer, explainAnswer, setStation } from "@/lib/api";
@@ -10,6 +11,7 @@ import { useSpeech } from "@/hooks/useVoice";
 import { useWakeLock } from "@/hooks/useWakeLock";
 import { useCommandListener } from "@/hooks/useCommandListener";
 import { StandBar, StandSetup } from "@/components/StandControls";
+import { useDisplayLink } from "@/hooks/useDisplay";
 import { speakable } from "@/lib/speakable";
 import type { StandCommand } from "@/lib/standCommands";
 
@@ -38,7 +40,9 @@ export default function LearnPage() {
 
 /** `stand`: a phone propped up with the front camera on the student and the desk: the phone talks, listens for short commands, and keeps the screen on. */
 function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand: boolean; childId: string | null; onExit: () => void }) {
-  const { videoRef, state, retry, startSample } = useCamera(stand ? "user" : "environment");
+  const { videoRef, state, retry, startSample, flip, side } = useCamera(stand ? "user" : "environment");
+  // Testing mode: the camera only reads when the child taps Check or says "check". Add ?auto=1 to the address to bring back automatic looking.
+  const manual = typeof window === "undefined" || new URLSearchParams(window.location.search).get("auto") !== "1";
   const [started, setStarted] = useState(!stand); // a stand starts after the student presses Start (sound and mic need a tap first)
   const [paused, setPaused] = useState(false);
   // A concept opens on its lesson (until the first question is solved); null = not known yet. No looking while it's open.
@@ -46,10 +50,12 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
   const voice = useSpeech({ childId: childId ?? undefined });
   const [shown, setShown] = useState<{ answer: string; steps: string[] } | null>(null);
   const [explaining, setExplaining] = useState(false);
-  const { coach, looking, note, reading, frameUrl, progress, error, authLost, askHint, askHelp, checkNow, goNext } = useLiveCoach(stationId, videoRef, state === "ready" && lessonOpen === false && started, { stand, hold: voice.speaking || voice.pending || explaining || !!shown });
+  const { coach, mistake, looking, note, reading, frameUrl, progress, error, authLost, askHint, askHelp, checkNow, goNext } = useLiveCoach(stationId, videoRef, state === "ready" && lessonOpen === false && started, { stand, manual, hold: voice.speaking || voice.pending || explaining || !!shown });
   const wake = useWakeLock(stand && started);
+  const display = useDisplayLink(stationId, stand);   // an optional TV or laptop that shows the question (the phone stays the camera and voice)
   const lastSpoken = useRef("");
-  const say = useCallback((text: string) => { lastSpoken.current = text; voice.speak(speakable(text), "teacher"); }, [voice]);
+  // Each kind of line has its own feeling: questions are clear and friendly, help is gentle, a good result is proud and happy.
+  const say = useCallback((text: string, mood: string = "teacher") => { lastSpoken.current = text; voice.speak(speakable(text), mood); }, [voice]);
   const questionLine = progress?.question_text ? `Question ${Math.max(progress.position, 1)} of ${progress.total}. ${progress.question_text}` : "";
 
   // The phone reads each new question aloud, then what the coach finds in the student's work.
@@ -62,10 +68,12 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
   const spokenCoach = useRef("");
   useEffect(() => {
     if (!stand || !started || !["good", "check", "done", "help", "retake"].includes(coach.tone)) return;
-    const line = [coach.headline, coach.detail, coach.question && `Think about this. ${coach.question}`, coach.hint && `Here is a hint. ${coach.hint}`].filter(Boolean).join(" ");
+    // Plain flowing sentences, the way a teacher talks: no labels such as "Here is a hint".
+    const stop = (t: string) => (/[.!?]$/.test(t.trim()) ? t.trim() : `${t.trim()}.`);
+    const line = [coach.headline, coach.detail, coach.hint, coach.question].filter(Boolean).map((t) => stop(String(t))).join(" ");
     if (line === spokenCoach.current) return;
     spokenCoach.current = line;
-    voice.speak(speakable(line), "teacher");
+    voice.speak(speakable(line), coach.tone === "done" || coach.tone === "good" ? "proud" : "gentle");
   }, [stand, started, coach, voice]);
 
   const [revealError, setRevealError] = useState("");
@@ -81,8 +89,8 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
     try {
       const r = await explainAnswer(stationId, explained);
       setExplained((e) => [...e, r.text]);
-      say(r.text);
-    } catch (e) { say(e instanceof Error ? e.message : "I couldn't explain it just now."); }
+      say(r.text, "gentle");
+    } catch (e) { say(e instanceof Error ? e.message : "I couldn't explain it just now.", "gentle"); }
     finally { setExplaining(false); }
   }, [stationId, explained, explaining, say]);
   const next = () => { setShown(null); setExplained([]); void goNext(); };
@@ -93,6 +101,29 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
     handedOver.current = progress.question_id;
     void reveal();
   }, [coach.handOver, shown, progress?.question_id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // What the bigger screen shows: one thing at a time. The question stays up; a hint, feedback or the answer appear when there is one;
+  // while the child writes (the phone is reading their work, or nothing is open) it goes calm: the question and nothing else.
+  const { linked, publish } = display;
+  useEffect(() => {
+    if (!linked || !progress?.question_id || !progress.question_text) return;
+    publish("SHOW_QUESTION", { question_id: progress.question_id, text: progress.question_text.slice(0, 1000), position: Math.max(progress.position, 1), total: progress.total });
+  }, [linked, progress?.question_id, progress?.question_text, progress?.position, progress?.total, publish]);
+  const lastView = useRef("");
+  useEffect(() => {
+    if (!linked) { lastView.current = ""; return; }
+    const key = `${coach.tone}|${coach.headline}|${coach.hint ?? ""}|${coach.question ?? ""}`;
+    if (key === lastView.current) return;
+    lastView.current = key;
+    // "My helper is resting" is shown on the big screen too, so it never sits silent on just the question.
+    const guidance = coach.tone === "good" || coach.tone === "check" || coach.tone === "done" || coach.tone === "help" || coach.headline === "My helper is resting";
+    if (coach.hint || coach.question) publish("SHOW_HINT", { text: (coach.hint ?? coach.question ?? "").slice(0, 1500) });
+    if (guidance) publish("SHOW_FEEDBACK", { text: [coach.headline, coach.detail].filter(Boolean).join(". ").slice(0, 600), tone: coach.headline === "My helper is resting" ? "help" : (coach.tone as "good" | "check" | "done" | "help") });
+    else if (coach.tone === "idle" || (coach.tone === "working" && coach.headline.startsWith("Reading"))) publish("FOCUS_MODE");
+  }, [linked, coach, publish]);
+  useEffect(() => { if (linked && shown) publish("SHOW_ANSWER", { answer: shown.answer.slice(0, 600), steps: shown.steps.slice(0, 8).map((x) => x.slice(0, 300)) }); }, [linked, shown, publish]);
+  useEffect(() => { if (linked && explained.length) publish("SHOW_HINT", { text: explained[explained.length - 1].slice(0, 1500) }); }, [linked, explained, publish]);
+  const onBigScreen = linked && display.status.connected;
 
   const onCommand = useCallback((c: StandCommand) => {
     if (c === "hint") { if (coach.canAskHint) void askHint(); else void askHelp(); }
@@ -117,6 +148,73 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
   }, [authLost, onExit]);
 
   const [showRead, setShowRead] = useState(false);
+  // Full-screen camera preview: a plain overlay (works everywhere), plus the browser's own full screen where it is allowed.
+  const [camFull, setCamFull] = useState(false);
+  // Cast view: for a phone that is screen-mirrored to a TV. The phone's own screen becomes the big-screen page (question, hints, answer), so the mirror
+  // is a clean full picture. The page pairs itself with this phone, so nobody types a code; the camera and voice keep running underneath.
+  const [castView, setCastView] = useState(false);
+  const castFrame = useRef<HTMLIFrameElement>(null);
+  const claimedFor = useRef("");
+  // Cast view goes full screen and asks the phone to turn landscape, so the mirrored TV gets a wide picture instead of a tall strip.
+  const enterCast = () => {
+    setCastView(true);
+    const el = document.documentElement;
+    void (el.requestFullscreen?.() ?? Promise.resolve()).catch(() => undefined).then(() => {
+      const o = screen.orientation as ScreenOrientation & { lock?: (t: string) => Promise<void> };
+      return o?.lock?.("landscape");
+    }).catch(() => undefined);
+  };
+  const leaveCast = () => {
+    setCastView(false);
+    try { screen.orientation.unlock(); } catch { /* not supported */ }
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+  };
+  const [castTvState, setCastTvState] = useState("");
+  const canPresent = typeof window !== "undefined" && "PresentationRequest" in window;
+  // Chrome's Cast button for a Chromecast or Google TV: the TV loads the big-screen page itself, so this phone keeps its own screen and camera.
+  const castToTv = useCallback(async () => {
+    try {
+      setCastTvState("Choose your TV…");
+      const Req = (window as unknown as { PresentationRequest: new (u: string[]) => { start: () => Promise<{ onmessage: ((e: MessageEvent) => void) | null; onclose: (() => void) | null; onterminate: (() => void) | null; send: (s: string) => void }> } }).PresentationRequest;
+      const conn = await new Req([`${window.location.origin}/tv?cast=1`]).start();
+      setCastTvState("Connecting to the TV…");
+      conn.onmessage = (e: MessageEvent) => {
+        try {
+          const m = JSON.parse(String(e.data)) as { type?: string; code?: string };
+          if (m.type === "drishti-pair" && m.code && /^\d{6}$/.test(m.code) && claimedFor.current !== m.code) {
+            claimedFor.current = m.code; void display.claim(m.code).then((ok) => setCastTvState(ok ? "Connected to the TV ✓" : "Could not pair. Try again."));
+          }
+        } catch { /* ignore */ }
+      };
+      conn.onclose = conn.onterminate = () => setCastTvState("TV disconnected.");
+      try { conn.send(JSON.stringify({ type: "hello" })); } catch { /* receiver not ready yet; it sends the code on connect */ }
+    } catch (err) {
+      setCastTvState((err as Error)?.name === "NotFoundError" ? "No Chromecast found on this Wi-Fi." : (err as Error)?.name === "AbortError" ? "" : "Could not start casting.");
+    }
+  }, [display]);
+  useEffect(() => {
+    if (!castView) { claimedFor.current = ""; return; }
+    const onMsg = (e: MessageEvent) => {
+      if (e.origin !== window.location.origin || e.source !== castFrame.current?.contentWindow) return;
+      const m = e.data as { type?: string; code?: string };
+      if (m?.type !== "drishti-pair" || !m.code || !/^\d{6}$/.test(m.code) || claimedFor.current === m.code) return;
+      claimedFor.current = m.code;
+      void display.claim(m.code);
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [castView, display]);
+  const openCamFull = () => { setCamFull(true); void document.documentElement.requestFullscreen?.().catch(() => undefined); };
+  const closeCamFull = () => { setCamFull(false); if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined); };
+  useEffect(() => {
+    if (!camFull) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") closeCamFull(); };
+    const onFs = () => { if (!document.fullscreenElement) setCamFull(false); };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("fullscreenchange", onFs);
+    return () => { window.removeEventListener("keydown", onKey); document.removeEventListener("fullscreenchange", onFs); };
+  }, [camFull]);
+  const standBar = <StandBar listening={listener.listening} heard={listener.heard} micError={listener.error} paused={paused} onPause={() => setPaused((p) => !p)} onCommand={onCommand} />;
   if (progress?.done && !shown) return <AllDone title={progress.homework_title} total={progress.total} onExit={onExit} />;
 
   const last = !!progress && progress.solved >= progress.total - 1;
@@ -125,7 +223,7 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
       {lesson && lessonOpen && <Lesson title={progress?.homework_title ?? null} text={lesson} onReady={() => setLessonOpen(false)} onExit={onExit} />}
       <div className={`flex flex-col gap-3 ${stand ? "shrink-0" : "min-h-0 flex-[3]"}`}>
         <div className="rounded-3xl bg-card p-5 ring-1 ring-line">
-          <div className="flex items-center justify-between text-sm font-semibold tracking-wide text-muted uppercase">
+          <div className="flex min-h-7 items-center justify-between pr-11 text-sm font-semibold tracking-wide text-muted uppercase">
             <span className="truncate">{progress?.homework_title ?? "Homework"}</span>
             {progress && progress.total > 0 && <span className="shrink-0 pl-3">Question {Math.max(progress.position, 1)} of {progress.total}</span>}
           </div>
@@ -134,10 +232,19 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
               <div className="h-full rounded-full bg-good transition-all" style={{ width: `${(progress.solved / progress.total) * 100}%` }} />
             </div>
           )}
-          <p className={`mt-3 leading-snug font-semibold ${stand ? "text-3xl" : "text-2xl"}`}>{progress?.question_text ?? "Getting your question…"}</p>
+          {onBigScreen
+            ? <p className="mt-3 text-xl font-semibold text-muted">Showing on the bigger screen. Write your answer on paper.</p>
+            : <p className={`mt-3 leading-snug font-semibold ${stand ? "text-3xl" : "text-2xl"}`}>{progress?.question_text ?? "Getting your question…"}</p>}
         </div>
-        <div className={`relative overflow-hidden rounded-3xl bg-ink ${stand ? "aspect-[4/3] w-full shrink-0" : "min-h-0 flex-1"}`}>
-          <video ref={videoRef} playsInline muted className={`h-full w-full ${stand ? "object-cover" : "object-contain"}`} />
+        {mistake && (
+          // Always drawn, so the big screen gets the circled page; the phone itself hides it while the big screen is showing it.
+          <div className={onBigScreen ? "hidden" : undefined}>
+            <MarkedPhoto attemptId={mistake.attemptId} mark={mistake.mark}
+              onImage={(image) => publish("SHOW_MARK", { image, caption: mistake.mark.token ? `Check: ${mistake.mark.token}` : "Check here" })} />
+          </div>
+        )}
+        <div className={`overflow-hidden bg-ink ${camFull ? "fixed inset-0 z-50" : `relative rounded-3xl ${stand ? (onBigScreen ? "h-[52vh] w-full shrink-0" : "aspect-[4/3] w-full shrink-0") : "min-h-0 flex-1"}`}`}>
+          <video ref={videoRef} playsInline muted className={`h-full w-full ${stand && !camFull ? "object-cover" : "object-contain"}`} />
           {looking && <span className="absolute top-3 left-3 flex items-center gap-2 rounded-full bg-ink/70 px-3 py-1 text-sm text-white"><span className="h-2 w-2 animate-pulse rounded-full bg-white" aria-hidden />Reading…</span>}
           {frameUrl && (
             // eslint-disable-next-line @next/next/no-img-element -- a local blob of the frame just sent
@@ -146,22 +253,41 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
           {reading.length > 0 && (
             <button onClick={() => setShowRead(true)} className="absolute bottom-3 left-3 rounded-full bg-ink/75 px-4 py-2 text-sm font-semibold text-white backdrop-blur active:opacity-80">🔍 What I read</button>
           )}
+          <button onClick={camFull ? closeCamFull : openCamFull} aria-label={camFull ? "Close full screen camera" : "Full screen camera"}
+            className={`absolute z-10 rounded-full bg-ink/75 px-4 py-2 text-sm font-semibold text-white backdrop-blur active:opacity-80 ${camFull ? "top-3 left-3" : "right-3 bottom-3"}`}>
+            {camFull ? "✕ Close" : "⛶ Full screen"}
+          </button>
+          {state === "ready" && !camFull && (
+            <button onClick={flip} aria-label={side === "user" ? "Switch to the back camera" : "Switch to the front camera"}
+              className="absolute top-3 left-3 z-10 rounded-full bg-ink/75 px-4 py-2 text-sm font-semibold text-white backdrop-blur active:opacity-80">🔄 Flip camera</button>
+          )}
+          {stand && started && !camFull && (
+            <button onClick={enterCast} aria-label="Open cast view for a mirrored TV"
+              className="absolute bottom-3 left-3 z-10 rounded-full bg-ink/75 px-4 py-2 text-sm font-semibold text-white backdrop-blur active:opacity-80">📺 Cast view</button>
+          )}
+          {castView && (
+            <div className="fixed inset-0 z-[60] bg-black">
+              <iframe ref={castFrame} src="/tv?embed=1" title="Big screen view" className="h-full w-full border-0" />
+              <button onClick={leaveCast} aria-label="Leave cast view"
+                className="absolute right-3 bottom-3 rounded-full bg-white/15 px-4 py-2 text-sm font-semibold text-white/80 backdrop-blur active:opacity-80">✕ Leave cast view</button>
+            </div>
+          )}
+          {camFull && stand && started && <div className="absolute inset-x-3 bottom-3">{standBar}</div>}
           {state !== "ready" && <CameraProblem state={state} onRetry={retry} onSample={startSample} />}
         </div>
-        {stand && started && (
-          <StandBar listening={listener.listening} heard={listener.heard} micError={listener.error} paused={paused} onPause={() => setPaused((p) => !p)} onCommand={onCommand} />
-        )}
+        {stand && started && standBar}
       </div>
 
       {showRead && <ReadPanel steps={reading} frameUrl={frameUrl} looking={looking} onClose={() => setShowRead(false)} />}
       <div className={`flex flex-col gap-3 ${stand ? "min-h-[45vh] shrink-0" : "min-h-0 flex-[2]"}`}>
         {stand && !started ? (
           <StandSetup onStart={() => { setStarted(true); voice.speak("Ready. I will read the first question."); }} onExit={onExit}
+            screen={{ claimed: display.status.claimed, connected: display.status.connected, error: display.error, onClaim: display.claim, onCastTv: canPresent ? castToTv : undefined, castTvState, nearby: display.nearby, elsewhere: display.elsewhere, onLookAgain: display.lookAgain, onCast: enterCast, onPick: display.claimNearby }}
             health={{ camera: state === "ready", mic: !listener.supported ? "unsupported" : listener.error === "denied" ? "denied" : "ok", wake: wake.supported ? (wake.active ? "on" : "off") : "unsupported" }} />
         ) : shown ? (
           <AnswerCard shown={shown} onNext={next} last={last} explained={explained} explaining={explaining} onExplain={() => void explainSimpler()} />
         ) : (
-          <Prompter coach={coach} looking={looking} note={note} onHint={askHint} onCheck={checkNow} onNext={goNext} lastQuestion={last} />
+          <Prompter coach={coach} looking={looking} note={note} onHint={askHint} onCheck={checkNow} onNext={goNext} lastQuestion={last} manual={manual} />
         )}
         {progress?.can_reveal && !shown && (
           <button onClick={reveal} className="self-center rounded-xl px-4 py-2 text-muted underline">Show me the answer</button>

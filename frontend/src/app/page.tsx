@@ -289,6 +289,16 @@ function Kids({ onUnlink, onLocked }: { onUnlink: () => void; onLocked: () => vo
   );
 }
 
+function subjectIcon(subject: string | null, kind?: string): string {
+  const s = (subject ?? "").toLowerCase();
+  if (kind === "concept") return "💡";
+  if (/math|arith|algebra|geometry/.test(s)) return "➗";
+  if (/science|physics|chem|bio/.test(s)) return "🔬";
+  if (/english|language|hindi|kannada|read/.test(s)) return "📖";
+  if (/social|history|geo|civic/.test(s)) return "🗺️";
+  return "📚";
+}
+
 function Homework({ child, pin, initialTab, onAsk, onBack, onLost }: { child: Child; pin: string; initialTab: "todo" | "history" | "books"; onAsk: (material: string, message: string) => void; onBack: () => void; onLost: (e: unknown) => void }) {
   const router = useRouter();
   const [items, setItems] = useState<KidHomework[] | null>(null);
@@ -320,40 +330,55 @@ function Homework({ child, pin, initialTab, onAsk, onBack, onLost }: { child: Ch
   if (picked && child.has_pin) return <PinPad name={child.name} error={error} onCancel={() => { setPicked(null); setError(""); }} onSubmit={(pin) => start(picked, pin)} />;
 
   return (
-    <main className="mx-auto flex h-full max-w-2xl flex-col gap-6 px-6 py-10">
-      <div className="flex items-center gap-4">
+    <main className="mx-auto flex h-full max-w-2xl flex-col gap-5 px-6 pt-[4.5rem] pb-8">
+      {/* The header sits level with the round mute button, which owns the top-right corner. */}
+      <div className="flex min-h-11 items-center gap-3 pr-14">
         <Avatar name={child.avatar} size="sm" />
-        <h1 className="flex-1 text-3xl font-semibold">Hi {child.name}!</h1>
-        <button onClick={onBack} className="text-muted underline">Back to buddy</button>
+        <h1 className="min-w-0 flex-1 truncate text-3xl font-semibold tracking-tight">Hi {child.name}!</h1>
+        <button onClick={onBack} className="shrink-0 rounded-full bg-paper px-4 py-2 text-base font-semibold text-muted active:opacity-70">← Buddy</button>
       </div>
-      <nav className="flex gap-1 rounded-full bg-paper p-1" aria-label="Homework or history">
+      <nav className="flex gap-1 rounded-full bg-paper p-1 shadow-inner" aria-label="Homework or history">
         {([["todo", "To do"], ["history", "📒 My work"], ["books", "📘 Books"]] as const).map(([id, label]) => (
           <button key={id} onClick={() => setTab(id)} aria-current={tab === id}
-            className={`flex-1 rounded-full px-4 py-2 text-lg font-semibold ${tab === id ? "bg-card shadow-sm" : "text-muted"}`}>{label}</button>
+            className={`flex-1 rounded-full px-2 py-2.5 text-base font-semibold whitespace-nowrap transition sm:px-4 sm:text-lg ${tab === id ? "bg-card text-ink shadow-sm ring-1 ring-line" : "text-muted"}`}>{label}</button>
         ))}
       </nav>
       {tab === "history" && <History child={child} onLost={onLost} onAsk={onAsk} />}
       {tab === "books" && <Books child={child} onLost={onLost} />}
       {tab === "todo" && reward && <RewardBanner childId={child.id} reward={reward} />}
-      {tab === "todo" && items?.length === 0 && <p className="text-xl text-muted">Nothing to do right now. Enjoy your day!</p>}
+      {tab === "todo" && items?.length === 0 && (
+        <div className="rounded-3xl bg-card p-8 text-center ring-1 ring-line">
+          <p className="text-5xl" aria-hidden>🌟</p>
+          <p className="mt-3 text-xl font-semibold">All clear!</p>
+          <p className="mt-1 text-muted">Nothing to do right now. Enjoy your day, or take a walk down the street.</p>
+        </div>
+      )}
       {tab === "todo" && error && <p role="alert" className="text-wrong">{error}</p>}
       {tab === "todo" && (
-        <label className="flex items-center gap-3 rounded-2xl bg-paper px-4 py-3 text-lg">
-          <input type="checkbox" className="size-6 accent-[#4338ca]" checked={stand} onChange={(e) => chooseStand(e.target.checked)} />
-          <span><span className="font-semibold">📱 Phone on a stand</span><span className="block text-sm text-muted">Front camera and voice. Say hint, check, next or repeat.</span></span>
-        </label>
+        <button type="button" role="switch" aria-checked={stand} onClick={() => chooseStand(!stand)}
+          className={`flex items-center gap-4 rounded-3xl p-4 text-left ring-1 transition active:opacity-80 ${stand ? "bg-blue/10 ring-blue/40" : "bg-paper ring-line"}`}>
+          <span className="grid size-11 shrink-0 place-items-center rounded-2xl bg-card text-2xl shadow-sm" aria-hidden>📱</span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-lg font-semibold">Phone on a stand</span>
+            <span className="block text-sm text-muted">Front camera and voice. Say hint, check, next or repeat.</span>
+          </span>
+          <span className={`relative h-8 w-14 shrink-0 rounded-full transition ${stand ? "bg-blue" : "bg-line"}`} aria-hidden>
+            <span className={`absolute top-1 size-6 rounded-full bg-white shadow transition-all ${stand ? "left-7" : "left-1"}`} />
+          </span>
+        </button>
       )}
       {tab === "todo" && <ul className="space-y-3 overflow-y-auto">
         {items?.map((h) => (
           <li key={h.homework_id}>
             <button
               onClick={() => (child.has_pin && !pin ? setPicked(h) : start(h, pin || undefined))}
-              className="flex w-full items-center gap-4 rounded-3xl bg-card p-5 text-left ring-1 ring-line active:opacity-70"
+              className="flex w-full items-center gap-4 rounded-3xl bg-card p-4 text-left shadow-sm ring-1 ring-line transition active:scale-[0.98] active:opacity-80"
             >
+              <span className="grid size-12 shrink-0 place-items-center rounded-2xl bg-paper text-2xl" aria-hidden>{subjectIcon(h.subject, h.kind)}</span>
               <div className="min-w-0 flex-1">
-                <p className="truncate text-xl font-semibold">{h.title}</p>
-                <p className="text-muted">
-                  {h.kind === "concept" ? "Learn · " : ""}{h.subject}{h.due_on ? ` · due ${new Date(h.due_on + "T00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}` : ""}
+                <p className="line-clamp-2 text-xl leading-snug font-semibold">{h.title}</p>
+                <p className="truncate text-muted">
+                  {h.kind === "concept" ? "Learn · " : ""}{h.subject}{h.total ? ` · ${h.total} question${h.total === 1 ? "" : "s"}` : ""}{h.due_on ? ` · due ${new Date(h.due_on + "T00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}` : ""}
                 </p>
               </div>
               <span className={`rounded-full px-4 py-2 text-lg font-semibold ${h.status === "done" ? "bg-good-bg text-good" : "bg-paper text-blue"}`}>

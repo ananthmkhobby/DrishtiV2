@@ -8,8 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings, validate_runtime_settings
 from app.exceptions import ACIError, aci_error_handler, generic_exception_handler, validation_error_handler
-from app.routers import (learning, adventure, auth, buddies, buddy, delivery_jobs, device, duel, family, health, history, market, neighbourhood, onboarding,
-                         practice, presence, race, ride, showdown, textbooks, town, wifi)
+from app.routers import (learning, display, adventure, auth, buddies, buddy, delivery_jobs, device, duel, family, health, history, market, neighbourhood, onboarding,
+                         practice, presence, race, ride, showdown, textbooks, town, wifi, worksheets)
 
 # Without this, the root logger defaults to WARNING and every logger.info(...)
 # call across the app (grading pipeline, etc.) is silently
@@ -96,8 +96,10 @@ def create_app() -> FastAPI:
     app.include_router(history.router, prefix=prefix)
     app.include_router(onboarding.router, prefix=prefix)
     app.include_router(textbooks.router, prefix=prefix)
+    app.include_router(worksheets.router, prefix=prefix)
     app.include_router(town.router, prefix=prefix)
     app.include_router(wifi.router, prefix=prefix)
+    app.include_router(display.router, prefix=prefix)
     for r in (learning, adventure, market, delivery_jobs, showdown, neighbourhood, presence, buddies, race, duel, ride):
         app.include_router(r.router, prefix=prefix)
 

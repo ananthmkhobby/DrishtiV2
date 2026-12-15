@@ -12,6 +12,7 @@ machinery lecture capture requires.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -174,25 +175,102 @@ async def _model_rotation(image_bgr: np.ndarray, api_key: str) -> int:
         return 0
 
 
+_GOOD_WORDS = 4.0        # about this many clearly read words and the page is already the right way up: leave it alone
+_VARIANT_MARGIN = 1.6    # a turned or mirrored copy must read at least this much better (and 3 more words) to be chosen
+
+
+def _readability(image_bgr: np.ndarray) -> float | None:
+    """How much Tesseract can read with confidence (about one per clear word). Upright writing reads; turned or mirrored writing does not. None = no Tesseract."""
+    try:
+        import pytesseract
+        from PIL import Image
+
+        h, w = image_bgr.shape[:2]
+        k = 1400 / max(h, w)   # small writing on a far-away page is lost below this
+        small = cv2.resize(image_bgr, (max(1, int(w * k)), max(1, int(h * k))), interpolation=cv2.INTER_AREA) if k < 1 else image_bgr
+        data = pytesseract.image_to_data(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)), config="--psm 6", output_type=pytesseract.Output.DICT)
+    except Exception:
+        return None
+    n = 0.0
+    for t, c in zip(data.get("text", []), data.get("conf", [])):
+        t = (t or "").strip()
+        try:
+            c = float(c)
+        except (TypeError, ValueError):
+            continue
+        # Mirrored or turned writing still yields "words" from Tesseract, but at low confidence: so count confidence, not words.
+        if c >= 60 and len(t) >= 2 and re.search(r"[A-Za-z0-9]", t):
+            n += c / 100.0
+    return n
+
+
+def _turn(image_bgr: np.ndarray, deg: int, mirrored: bool) -> np.ndarray:
+    out = cv2.flip(image_bgr, 1) if mirrored else image_bgr
+    return {0: out, 90: cv2.rotate(out, cv2.ROTATE_90_CLOCKWISE), 180: cv2.rotate(out, cv2.ROTATE_180),
+            270: cv2.rotate(out, cv2.ROTATE_90_COUNTERCLOCKWISE)}[deg]
+
+
+_orient_cache: dict[str, tuple[int, bool, float]] = {}  # station -> (turn, mirrored, when): a camera keeps being held the same way
+
+
 async def orient(image_bgr: np.ndarray, api_key: str, cache_key: str) -> np.ndarray:
     """
-    Upright the page whatever way it is held. Tesseract first (free). When it cannot tell (not installed, or too
-    little writing for it, which is common with a few marker words) a small vision model decides, once per station
-    per few minutes. Then the leftover tilt is straightened.
+    Upright the page whatever way it is held: turned 90/180/270, mirrored (a selfie camera), or tilted. Every turn is CHECKED by
+    whether the writing then reads better, because a guess about orientation (Tesseract's, or the vision model's, which was
+    measured to turn an upright page about one time in three) is worse than leaving the photo alone.
+      1. Already readable the way it is: leave it.
+      2. Otherwise try the way this camera was fixed last time, then all eight ways (4 turns, mirrored or not) and keep the best
+         only if it clearly reads better.
+      3. Tesseract unavailable, or no way reads at all: ask a small vision model, and use its answer only when there is
+         nothing to check it against.
+    Then the leftover tilt is straightened.
     """
     import time
 
     out = _rotate_cardinal(image_bgr)
+    base = _readability(out)
+    if base is not None and base >= _GOOD_WORDS:
+        _orient_cache[cache_key] = (0, False, time.monotonic())
+        return deskew(out)
+
+    if base is not None:
+        def clearly_better(s: float, ref: float) -> bool:
+            return s >= 3 and s >= ref * _VARIANT_MARGIN + 1
+        hit = _orient_cache.get(cache_key)
+        if hit and time.monotonic() - hit[2] < _ROT_TTL and (hit[0], hit[1]) != (0, False):
+            cand = _turn(image_bgr, hit[0], hit[1])
+            s = _readability(cand)
+            if s is not None and clearly_better(s, base):
+                return deskew(cand)
+        best, best_s, best_key = out, base, (0, False)
+        for mirrored in (False, True):
+            for deg in (0, 90, 180, 270):
+                if (deg, mirrored) == (0, False):
+                    continue
+                s = _readability(_turn(image_bgr, deg, mirrored))
+                if s is not None and s > best_s:
+                    best_s, best_key = s, (deg, mirrored)
+        if best_key != (0, False) and clearly_better(best_s, base):
+            logger.info("orient: turning %d degrees%s (reads %.0f words instead of %.0f)", best_key[0], ", mirrored" if best_key[1] else "", best_s, base)
+            _orient_cache[cache_key] = (best_key[0], best_key[1], time.monotonic())
+            return deskew(_turn(image_bgr, *best_key))
+        if best_s >= 3 or not api_key:
+            return deskew(out)         # it reads a little: nothing clearly better, so leave it as it is
+
+    # Nothing to check against (no Tesseract, or the page reads nowhere in any orientation, as real handwriting often does): the
+    # vision model's word. It is wrong about one time in three on an upright page, so it is asked twice and acted on only when both
+    # answers agree. Once per station per few minutes.
     if out is image_bgr and api_key:
         hit = _rot_cache.get(cache_key)
         if hit and time.monotonic() - hit[1] < _ROT_TTL:
             deg = hit[0]
         else:
-            deg = await _model_rotation(image_bgr, api_key)
+            first, second = await asyncio.gather(_model_rotation(image_bgr, api_key), _model_rotation(image_bgr, api_key))
+            deg = first if first == second else 0
             _rot_cache[cache_key] = (deg, time.monotonic())
         if deg:
             logger.info("orient: model says turn %d degrees", deg)
-            out = cv2.rotate(image_bgr, {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}[deg])
+            out = _turn(image_bgr, deg, False)
     return deskew(out)
 
 
@@ -626,6 +704,9 @@ the handwritten form is genuinely ambiguous even at full resolution, \
 transcribe your best reading and let a LOWER per-step confidence carry that \
 uncertainty — don't silently pick whichever reading seems more \
 "textbook-plausible" if the ink itself doesn't clearly support it.
+- The question is given ONLY so you can tell whether the page is about it. It must never influence what you transcribe. Copy every digit, sign and \
+word exactly as the ink shows, even when it is wrong, differs from the question, or you could work out a different answer. A child who wrote \
+"3 + 13 = 26" under the question "3 x 13" wrote exactly that: never turn it into "3 x 13 = 39".
 - Never invent steps that aren't actually written on the page.
 - Do not solve the question yourself or add any step the student didn't write.
 - If steps is empty, "empty_reason" MUST explain why, distinguishing three \
@@ -888,6 +969,336 @@ async def reread_step(
         logger.info("reread_step: failed (%s)", exc)
         return None
     return (text, conf) if text else None
+
+
+def _ink_mask(image_bgr: np.ndarray, region: list[float], pad: float = 150.0) -> np.ndarray | None:
+    """A binary mask of the pen strokes inside a rough region (0-1000 of the photo), for measuring how the writing is tilted."""
+    h, w = image_bgr.shape[:2]
+    x1, y1, x2, y2 = region
+    sx1, sy1 = int(max(0, x1 - pad) / 1000 * w), int(max(0, y1 - pad) / 1000 * h)
+    sx2, sy2 = int(min(1000, x2 + pad) / 1000 * w), int(min(1000, y2 + pad) / 1000 * h)
+    if sx2 - sx1 < 12 or sy2 - sy1 < 12:
+        return None
+    win = cv2.cvtColor(image_bgr[sy1:sy2, sx1:sx2], cv2.COLOR_BGR2GRAY)
+    k = 360 / max(win.shape)
+    if k < 1:
+        win = cv2.resize(win, (max(1, int(win.shape[1] * k)), max(1, int(win.shape[0] * k))), interpolation=cv2.INTER_AREA)
+    bg = cv2.GaussianBlur(cv2.dilate(win, np.ones((7, 7), np.uint8)), (0, 0), max(6.0, min(win.shape) / 6))
+    diff = bg.astype(np.int16) - win.astype(np.int16)
+    thr = max(14.0, min(40.0, 0.45 * float(np.percentile(diff, 99.7))))
+    mask = (diff > thr).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask)
+    keep = np.zeros_like(mask)
+    for i in range(1, n):
+        x, y, bw, bh, area = stats[i]
+        if area >= 6 and max(bw, bh) <= 0.3 * min(win.shape):
+            keep[lab == i] = 1
+    return keep if keep.sum() >= 30 else None
+
+
+def writing_tilt(mask: np.ndarray) -> float:
+    """
+    How far (degrees, -45 to 45) the writing is tilted from the picture's axes. The mask is turned through every angle and the one where
+    the strokes pile up into the sharpest rows (or columns, if the page lies on its side) wins; written lines separate best when aligned.
+    A pen stroke mask of two short lines is too sparse for a principal-axis fit, which is why this is a profile search.
+    """
+    h, w = mask.shape
+    side = int(np.hypot(h, w)) + 2
+    canvas = np.zeros((side, side), np.uint8)
+    oy, ox = (side - h) // 2, (side - w) // 2
+    canvas[oy : oy + h, ox : ox + w] = mask * 255
+    best, best_angle = -1.0, 0.0
+    for angle in range(-45, 45, 1):
+        rot = cv2.warpAffine(canvas, cv2.getRotationMatrix2D((side / 2, side / 2), angle, 1.0), (side, side), flags=cv2.INTER_NEAREST)
+        rows, cols = rot.sum(axis=1).astype(np.float64), rot.sum(axis=0).astype(np.float64)
+        score = max(rows.var(), cols.var())
+        if score > best:
+            best, best_angle = score, float(angle)
+    return best_angle
+
+
+def rotate_expand(image_bgr: np.ndarray, angle: float) -> np.ndarray:
+    """The image turned by `angle` degrees (counter-clockwise positive, as OpenCV does), grown so nothing is cut off, on white."""
+    h, w = image_bgr.shape[:2]
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+    cos, sin = abs(m[0, 0]), abs(m[0, 1])
+    nw, nh = int(h * sin + w * cos), int(h * cos + w * sin)
+    m[0, 2] += nw / 2 - w / 2
+    m[1, 2] += nh / 2 - h / 2
+    return cv2.warpAffine(image_bgr, m, (nw, nh), flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+
+
+async def straighten(image_bgr: np.ndarray, texts: list[str], api_key: str, model: str = "gpt-4o") -> np.ndarray:
+    """
+    The photo with its writing level and upright, for drawing a circle on. Two separate problems, solved separately: a labelled-cell look finds
+    where the writing is, the strokes there give the tilt (modulo 90 degrees), and then a vote among the four quarter-turns picks the upright one.
+    Returns the photo itself when nothing needed doing or a step could not be done.
+    """
+    out = image_bgr
+    try:
+        cells = await locate_lines(image_bgr, texts, api_key, model)
+        if cells:
+            region = [min(b[0] for b in cells), min(b[1] for b in cells), max(b[2] for b in cells), max(b[3] for b in cells)]
+            mask = _ink_mask(image_bgr, region)
+            if mask is not None:
+                tilt = writing_tilt(mask)
+                if abs(tilt) >= 3:
+                    logger.info("straighten: writing tilted %.0f degrees", tilt)
+                    out = rotate_expand(image_bgr, -tilt)
+        turn = await upright_degrees(out, api_key, model)
+        if turn:
+            out = cv2.rotate(out, {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}[turn])
+    except Exception as exc:
+        logger.info("straighten: failed (%s)", exc)
+        return image_bgr
+    return out
+
+
+async def upright_degrees(image_bgr: np.ndarray, api_key: str, model: str = "gpt-4o") -> int:
+    """
+    Clockwise degrees (0, 90, 180 or 270) that stand the handwriting upright. Asking a vision model "how many degrees" is unreliable (it said 180
+    for a page lying on its side), and reading the page works in every orientation, so the four turns are shown side by side, labelled, and
+    the model is asked which one has the writing upright. It is asked four times with the pictures in a different order each time, and a turn is made only
+    when one turn has at least two of the four votes and more than any other; otherwise 0.
+    """
+    if not api_key:
+        return 0
+    cands = {0: image_bgr, 90: cv2.rotate(image_bgr, cv2.ROTATE_90_CLOCKWISE), 180: cv2.rotate(image_bgr, cv2.ROTATE_180),
+             270: cv2.rotate(image_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)}
+
+    def sheet(order: list[int]) -> str:
+        tiles = []
+        for label, deg in zip("ABCD", order):
+            im = cands[deg]
+            k = 400 / max(im.shape[:2])
+            im = cv2.resize(im, (max(1, int(im.shape[1] * k)), max(1, int(im.shape[0] * k))))
+            canvas = np.full((444, 444, 3), 255, np.uint8)
+            canvas[30 : 30 + im.shape[0], 2 : 2 + im.shape[1]] = im[:410, :440]
+            cv2.putText(canvas, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 200), 2)
+            tiles.append(canvas)
+        return encode_for_vision(np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:])]), target_min_dim=512)
+
+    async def pick(order: list[int]) -> int | None:
+        try:
+            from openai import AsyncOpenAI
+
+            resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
+                model=model, temperature=0, timeout=25, response_format={"type": "json_object"},
+                messages=[{"role": "user", "content": [
+                    {"type": "text", "text": "Four copies of the same photo of a handwritten page, each turned a different way and labelled A, B, C and D. "
+                                             "Exactly one shows the handwriting upright (readable left to right, top to bottom, letters the right way up). "
+                                             'Which one? JSON: {"upright": "A" | "B" | "C" | "D"}'},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + sheet(order), "detail": "high"}},
+                ]}],
+            )
+            got = str(json.loads(resp.choices[0].message.content or "{}").get("upright", "")).strip().upper()
+            return dict(zip("ABCD", order)).get(got)
+        except Exception as exc:
+            logger.info("upright_degrees: failed (%s)", exc)
+            return None
+
+    votes = [v for v in await asyncio.gather(pick([0, 90, 180, 270]), pick([180, 270, 0, 90]), pick([90, 180, 270, 0]), pick([270, 0, 90, 180])) if v is not None]
+    tally = sorted(((votes.count(d), d) for d in set(votes)), reverse=True)
+    logger.info("upright_degrees: votes %s", votes)
+    if not tally or tally[0][0] < 2 or (len(tally) > 1 and tally[1][0] == tally[0][0]):
+        return 0
+    return tally[0][1]
+
+
+def ink_lines(image_bgr: np.ndarray, region: list[float], pad: float = 150.0) -> list[list[float]]:
+    """
+    Every line of pen strokes inside a rough region (0-1000 of the photo), top to bottom, each as a tight box. Strokes are pixels clearly darker
+    than the paper right around them, so uneven light across the page does not matter. Strokes whose heights overlap form one line. The region is
+    widened by `pad` because it comes from coarse cells and can be a row out; the caller picks the line that is nearest where it expected one.
+    """
+    try:
+        h, w = image_bgr.shape[:2]
+        x1, y1, x2, y2 = region
+        sx1, sy1 = int(max(0, x1 - pad) / 1000 * w), int(max(0, y1 - pad) / 1000 * h)
+        sx2, sy2 = int(min(1000, x2 + pad) / 1000 * w), int(min(1000, y2 + pad) / 1000 * h)
+        if sx2 - sx1 < 12 or sy2 - sy1 < 12:
+            return []
+        win = cv2.cvtColor(image_bgr[sy1:sy2, sx1:sx2], cv2.COLOR_BGR2GRAY)
+        sigma = max(8.0, min(win.shape) / 6)
+        bg = cv2.GaussianBlur(cv2.dilate(win, np.ones((15, 15), np.uint8)), (0, 0), sigma)   # dilate first so strokes do not pull the paper level down
+        diff = bg.astype(np.int16) - win.astype(np.int16)
+        thr = max(14.0, min(40.0, 0.45 * float(np.percentile(diff, 99.7))))   # faint pencil needs a lower bar than a dark pen
+        ink = (diff > thr).astype(np.uint8)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(ink, np.ones((3, 3), np.uint8)))
+        blobs = sorted(((x, y, x + bw, y + bh) for x, y, bw, bh, area in stats[1:]
+                        if area >= 12 and max(bw, bh) <= 0.3 * min(win.shape)), key=lambda b: b[1])   # a pen stroke is small; a pipe or a page edge is not
+        rows: list[list[tuple]] = []
+        for b in blobs:
+            if rows and b[1] <= max(r[3] for r in rows[-1]) + 4:     # starts inside (or just under) the previous row: same line
+                rows[-1].append(b)
+            else:
+                rows.append([b])
+        out = []
+        for r in rows:
+            # handwriting is one clump: keep the clump holding most strokes, and drop stray marks (a pipe, a stain) lying far to either side
+            r = sorted(r, key=lambda t: t[0])
+            gap = 2.2 * max(20.0, float(np.median([t[3] - t[1] for t in r])))
+            clumps, cur = [], [r[0]]
+            for t in r[1:]:
+                if t[0] - max(c[2] for c in cur) > gap:
+                    clumps.append(cur)
+                    cur = [t]
+                else:
+                    cur.append(t)
+            clumps.append(cur)
+            best = max(clumps, key=lambda c: sum((t[2] - t[0]) * (t[3] - t[1]) for t in c))
+            out.append([min(t[0] for t in best), min(t[1] for t in best), max(t[2] for t in best), max(t[3] for t in best)])
+        return [[round((sx1 + r[0]) / w * 1000, 1), round((sy1 + r[1]) / h * 1000, 1), round((sx1 + r[2]) / w * 1000, 1), round((sy1 + r[3]) / h * 1000, 1)]
+                for r in out]
+    except Exception as exc:
+        logger.info("ink_lines: failed (%s)", exc)
+        return []
+
+
+def nearest_line(lines: list[list[float]], cell_box: list[float]) -> list[float] | None:
+    """The ink line whose middle is closest (vertically) to the middle of the coarse cell box."""
+    if not lines:
+        return None
+    cy = (cell_box[1] + cell_box[3]) / 2
+    return min(lines, key=lambda r: abs((r[1] + r[3]) / 2 - cy))
+
+
+_CELLS = 10   # the photo is cut into _CELLS x _CELLS labelled cells
+
+
+def _grid_image(image_bgr: np.ndarray) -> np.ndarray:
+    """A copy cut into labelled cells (columns A-J, rows 1-10), the label small in each cell's corner so the writing stays readable."""
+    h, w = image_bgr.shape[:2]
+    k = 1000 / max(h, w)
+    im = cv2.resize(image_bgr, (int(w * k), int(h * k))) if k < 1 else image_bgr.copy()
+    H, W = im.shape[:2]
+    for i in range(_CELLS + 1):
+        x, y = int(i * W / _CELLS), int(i * H / _CELLS)
+        cv2.line(im, (x, 0), (x, H - 1), (0, 140, 255), 1)
+        cv2.line(im, (0, y), (W - 1, y), (0, 140, 255), 1)
+    for r in range(_CELLS):
+        for c in range(_CELLS):
+            cv2.putText(im, f"{chr(65 + c)}{r + 1}", (int(c * W / _CELLS) + 3, int(r * H / _CELLS) + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 255), 1, cv2.LINE_AA)
+    return im
+
+
+def _cell_box(cells: list[str]) -> list[float] | None:
+    """The 0-1000 box covering a list of cell labels like "F3", or None when none of them is a valid label."""
+    cols, rows = [], []
+    for c in cells:
+        m = re.fullmatch(r"\s*([A-Ja-j])\s*(10|[1-9])\s*", str(c))
+        if m:
+            cols.append(ord(m.group(1).upper()) - 65)
+            rows.append(int(m.group(2)) - 1)
+    if not cols:
+        return None
+    n = 1000 / _CELLS
+    return [min(cols) * n, min(rows) * n, (max(cols) + 1) * n, (max(rows) + 1) * n]
+
+
+async def locate_lines(image_bgr: np.ndarray, texts: list[str], api_key: str, model: str = "gpt-4o", timeout_sec: int = 30) -> list[list[float]] | None:
+    """
+    Where each written line is, as a box (0-1000 of the photo). The extraction call returns placeholder-looking boxes ([100,200,300,250]) and
+    a model cannot read coordinates off a bare photo, but it can say which labelled cell a piece of writing sits in. So the photo is cut into
+    labelled cells and the model names the cells each line covers; the box is those cells. One box per text, or None when unusable. The
+    caller tightens each box onto the ink.
+    """
+    if not api_key or not texts:
+        return None
+    try:
+        from openai import AsyncOpenAI
+
+        b64 = encode_for_vision(_grid_image(image_bgr), target_min_dim=1000)
+        listing = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
+        resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
+            model=model, temperature=0, timeout=timeout_sec, response_format={"type": "json_object"},
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": "This photo is cut into cells by orange lines. Each cell has a small red label in its top-left corner: a column letter (A-J, left to right) "
+                                         "and a row number (1-10, top to bottom), e.g. C4. These handwritten lines are on the page:\n" + listing + "\n"
+                                         "For each line, list the labels of the cells that its handwriting touches. Reply ONLY JSON: "
+                                         '{"lines": [["C4", "D4"], ...]} with one list per line, in the same order.'},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}},
+            ]}],
+        )
+        lines = json.loads(resp.choices[0].message.content or "{}").get("lines") or []
+        boxes = [_cell_box(x) if isinstance(x, list) else None for x in lines[: len(texts)]]
+        return boxes if len(boxes) == len(texts) and all(boxes) else None
+    except Exception as exc:
+        logger.info("locate_lines: failed (%s)", exc)
+        return None
+
+
+_BLIND_PROMPT = """Copy the HANDWRITTEN lines on this page, top to bottom, exactly as written, character by character: every digit, every sign
+(+ - x / = and so on), every letter. Ignore printed text. The writer may have made mistakes; copy them as they are. Do not correct, simplify,
+complete or solve anything, and do not guess what they meant.
+Output ONLY JSON: {"lines": ["<handwritten line 1>", "<line 2>", ...]}"""
+
+_SKELETON_KEEP = re.compile(r"[0-9+*/]")   # handwriting blurs "=" and "-" and the dots, so only digits and + x / are compared
+
+
+def math_skeleton(text: str) -> str:
+    """Only the digits and the + x / signs of a line, with the look-alike signs made one: what must match for two readings to agree."""
+    t = (text or "").lower().replace("\u00d7", "*").replace("\u00b7", "*").replace("\u00f7", "/").replace("\u2212", "-").replace("\u2013", "-").replace(":", "/")
+    t = re.sub(r"(?<=\d)\s*x\s*(?=\d)", "*", t)       # "3 x 13" is a multiplication, not the letter x
+    return "".join(_SKELETON_KEEP.findall(t))
+
+
+def _is_subsequence(small: str, big: str) -> bool:
+    it = iter(big)
+    return all(ch in it for ch in small)
+
+
+async def blind_page_read(image_bgr: np.ndarray, api_key: str, model: str = "gpt-4o", timeout_sec: int = 30) -> list[str] | None:
+    """The page's handwriting read by a model that is told neither the question nor the first reading, so it cannot lean toward the expected answer."""
+    if not api_key:
+        return None
+    try:
+        from openai import AsyncOpenAI
+
+        b64 = encode_for_vision(image_bgr)
+        resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
+            model=model, temperature=0, timeout=timeout_sec, response_format={"type": "json_object"},
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": _BLIND_PROMPT},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}},
+            ]}],
+        )
+        data = json.loads(resp.choices[0].message.content or "{}")
+        lines = [str(x).strip() for x in (data.get("lines") or []) if str(x).strip()]
+    except Exception as exc:
+        logger.info("blind_page_read: failed (%s)", exc)
+        return None
+    return lines
+
+
+async def verify_steps(image_bgr: np.ndarray, extraction: dict, api_key: str, model: str = "gpt-4o") -> dict:
+    """
+    The first reading is made knowing the question, and a vision model will quietly write the answer it expects ("3 + 13 = 26" read as
+    "3 x 13 = 39"). So when the steps hold numbers, the page is read AGAIN with no question and no first reading. The digits and signs of
+    the first reading must all appear, in order, in that blind reading. If they do not, the two readings disagree about what the child wrote,
+    and nobody is marked on a guess: the step is flagged and the child is asked to rewrite it clearly. Never raises: on any failure the first
+    reading stands.
+    """
+    steps = extraction.get("steps") or []
+    first = "".join(math_skeleton(s.get("text", "")) for s in steps)
+    if not api_key or not any(ch.isdigit() for ch in first):
+        return extraction
+    lines = await blind_page_read(image_bgr, api_key, model)
+    if lines is None:
+        return extraction
+    blind = "".join(math_skeleton(x) for x in lines)
+    extraction["blind_lines"] = lines
+    if _is_subsequence(first, blind):
+        for s in steps:
+            s["verified"] = True
+        return extraction
+    logger.info("verify_steps: first read %r but a blind read of the page says %r", [s.get("text") for s in steps], lines)
+    for s in steps:
+        s["verified"] = False
+    extraction["overall_confidence"] = min(float(extraction.get("overall_confidence", 1) or 1), 0.3)
+    extraction["empty_reason"] = "illegible"
+    extraction["steps_disagreed"] = True
+    return extraction
 
 
 # ---------------------------------------------------------------------------

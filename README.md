@@ -1,8 +1,8 @@
 # Drishti
 
-A home-learning box for children. A calm buddy that helps with homework without giving answers away, a parent area for
-setting things up, and **Namma Bengaluru**, a small 3D neighbourhood where children can walk around, meet invented
-"people of Bengaluru", and (with both parents' approval) meet real friends.
+Drishti helps children become independent learners. Homework is where it starts: a calm buddy that asks before it tells, so children need
+less help each week, and a parent area that shows how much less. Also **Namma Bengaluru**, a small 3D neighbourhood where children can walk
+around, meet invented "people of Bengaluru", and (with both parents' approval) meet real friends.
 
 | Part | Where | Stack |
 |---|---|---|
@@ -17,6 +17,11 @@ setting things up, and **Namma Bengaluru**, a small 3D neighbourhood where child
 - **Parent area** (`/guardian`): add children, forward homework, upload textbooks, set rules, manage friendships.
 - **WhatsApp**: forward a school note to the box's number and it becomes homework (Twilio sandbox, see
   [docs/WHATSAPP_TWILIO.md](docs/WHATSAPP_TWILIO.md)).
+- **Second screen (Connect)**: on a TV or laptop open `/display`; it shows a 6-digit code. On the phone-on-a-stand set-up screen type it under
+  *Show on a bigger screen*. The phone stays the camera and voice; the big screen shows the question, hints and answer, and goes calm while the
+  child writes. It clears if the phone goes quiet for 30 seconds. Plain static page, so old TV browsers can run it. The text scales to fit any
+  screen shape; press **F** (or double-click) for full screen and **T** for a light screen. Open `/display?demo=1` to check a TV or projector
+  with sample screens and no phone.
 - **Textbook library**: parents upload PDFs; homework is built from the textbook first, then extended.
 - **Namma Bengaluru safety rules** (enforced on the server): off by default per child; children see only made-up
   nicknames; fixed phrases only, no free typing between children; a friendship needs **both** parents to agree;

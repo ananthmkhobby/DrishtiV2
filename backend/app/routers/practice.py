@@ -6,7 +6,7 @@ import hashlib
 import logging
 import uuid
 
-from fastapi import Form, APIRouter, BackgroundTasks, File, UploadFile
+from fastapi import Form, APIRouter, BackgroundTasks, File, Response, UploadFile
 from sqlalchemy import func, select
 
 from app import demo  # DEMO
@@ -133,6 +133,23 @@ async def get_attempt(attempt_id: uuid.UUID, db: DB, p: AttemptAny):
     if not attempt:
         raise ACIError("ATTEMPT_NOT_FOUND", "Practice attempt not found", 404)
     return PracticeAttemptResponse.from_orm(attempt)
+
+
+@router.get("/practice-attempts/{attempt_id}/photo")
+async def attempt_photo(attempt_id: uuid.UUID, db: DB, p: AttemptAny):
+    """
+    The photo as it was graded: turned upright, straightened and cropped to the page. The marks on the steps (step.mark.box) are
+    positions on THIS image, so showing them anywhere else would put the circle in the wrong place.
+    """
+    attempt = await db.get(PracticeAttempt, attempt_id)
+    if not attempt or not attempt.image_path:
+        raise ACIError("PHOTO_NOT_FOUND", "There is no photo for this try.", 404)
+    try:
+        data = await storage_service.load_frame_bytes(attempt.image_path)
+    except Exception as exc:
+        logger.info("photo for attempt %s could not be read: %s", attempt_id, exc)
+        raise ACIError("PHOTO_NOT_FOUND", "That photo is no longer kept.", 404) from exc
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
 async def _grade_of(db, attempt) -> int | None:

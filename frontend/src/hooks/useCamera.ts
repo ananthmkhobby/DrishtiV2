@@ -9,6 +9,8 @@ export function useCamera(facing: "environment" | "user" = "environment") {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [state, setState] = useState<CameraState>("starting");
+  const [override, setOverride] = useState<"environment" | "user" | null>(null);
+  const side = override ?? facing;
 
   const start = useCallback(async () => {
     setState("starting");
@@ -17,10 +19,24 @@ export function useCamera(facing: "environment" | "user" = "environment") {
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-        audio: false,
-      });
+      const size = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+      // "ideal" is only a preference and many phones ignore it and open the rear camera. Ask for the exact side first,
+      // and fall back to the preference only when the device has no such camera (a laptop webcam, say).
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: side }, ...size }, audio: false });
+      } catch (e) {
+        if (e instanceof DOMException && e.name === "NotAllowedError") throw e;
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: side }, ...size }, audio: false });
+      }
+      // Still the wrong side? Look for a camera whose label names the side we want.
+      if (side === "user" && stream.getVideoTracks()[0]?.getSettings().facingMode === "environment") {
+        const front = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === "videoinput" && /front|user|selfie|facetime/i.test(d.label));
+        if (front) {
+          stream.getTracks().forEach((t) => t.stop());
+          stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: front.deviceId }, ...size }, audio: false });
+        }
+      }
       streamRef.current = stream;
       const v = videoRef.current;
       if (v) {
@@ -31,7 +47,7 @@ export function useCamera(facing: "environment" | "user" = "environment") {
     } catch (e) {
       setState(e instanceof DOMException && e.name === "NotAllowedError" ? "denied" : "unavailable");
     }
-  }, [facing]);
+  }, [side]);
 
   /** Demo: no webcam needed. Shows a canvas notebook that fills in as if a child were writing. */
   const startSample = useCallback(async () => {
@@ -51,5 +67,6 @@ export function useCamera(facing: "environment" | "user" = "environment") {
     return () => streamRef.current?.getTracks().forEach((t) => t.stop());
   }, [start]);
 
-  return { videoRef, state, retry: start, startSample };
+  const flip = useCallback(() => { streamRef.current?.getTracks().forEach((t) => t.stop()); setOverride(side === "user" ? "environment" : "user"); }, [side]);
+  return { videoRef, state, retry: start, startSample, flip, side };
 }

@@ -4,6 +4,27 @@ import { ApiError, buddyListen, buddySpeak } from "@/lib/api";
 import { onMute, setMuted, useMuted } from "@/lib/sound";
 import { recordedLine } from "@/lib/voiceLines";
 
+/** Sentences grouped into pieces of at most ~300 characters, never cutting a sentence in two (a very long one is cut at a comma). */
+export function splitForSpeech(text: string, max = 300): string[] {
+  const sentences = text.replace(/\s+/g, " ").trim().match(/[^.!?]+[.!?]*\s*/g) ?? [text];
+  const pieces: string[] = [];
+  let cur = "";
+  const push = () => { if (cur.trim()) pieces.push(cur.trim()); cur = ""; };
+  for (const raw of sentences) {
+    let s = raw;
+    while (s.length > max) {                       // one huge sentence: cut at the last comma that fits
+      const at = s.lastIndexOf(",", max);
+      const cut = at > 60 ? at + 1 : max;
+      if (cur.length + cut > max) push();
+      cur += s.slice(0, cut); push(); s = s.slice(cut);
+    }
+    if (cur.length + s.length > max) push();
+    cur += s;
+  }
+  push();
+  return pieces.length ? pieces : [text];
+}
+
 /**
  * The buddy's voice, best available first:
  *   1. a recorded fixed line (lib/voiceLines.ts): instant, offline
@@ -38,21 +59,25 @@ export function useSpeech(opts: { childId?: string } = {}) {
     u.voice = en.find((v) => /natural|neural|premium|enhanced/i.test(v.name) && /IN|GB|US/i.test(v.lang))
       ?? en.find((v) => /google (uk|us|india)|veena|rishi|samantha|serena|karen|zira/i.test(v.name))
       ?? en.find((v) => /en[-_]IN/i.test(v.lang)) ?? en[0] ?? null;
-    u.pitch = 1.05;
-    u.rate = 0.88;   // a teacher's dictation pace, not a screen reader's
+    u.pitch = 1;
+    u.rate = 1;      // normal, standard speaking speed
     u.onstart = () => setSpeaking(true);
     u.onend = u.onerror = () => setSpeaking(false);
     setSpeaking(true); setPending(false);
     window.speechSynthesis.speak(u);
   }, [supported]);
 
-  const play = useCallback((url: string, fallback: string, revoke = false) => {
+  const play = useCallback((url: string, fallback: string, revoke = false, onEnd?: () => void) => {
     const a = new Audio(url);
     clip.current = a;
     const failed = () => { if (clip.current === a) { clip.current = null; speakWithDevice(fallback); } };
     const done = () => { if (revoke) URL.revokeObjectURL(url); };
     a.onplaying = () => { setSpeaking(true); setPending(false); };
-    a.onended = () => { done(); if (clip.current === a) clip.current = null; setSpeaking(false); };
+    a.onended = () => {
+      done(); if (clip.current === a) clip.current = null;
+      if (onEnd) { onEnd(); return; }   // another piece follows: stay "speaking" so nothing starts listening or looking in the gap
+      setSpeaking(false);
+    };
     // Not playable (file missing, or the browser blocked sound until a touch): fall back to the device voice.
     a.onerror = () => { done(); failed(); };
     a.play().catch(() => { done(); failed(); });
@@ -67,12 +92,29 @@ export function useSpeech(opts: { childId?: string } = {}) {
     if (recorded) { play(recorded, idOrText); return; }
     if (!childId || (typeof navigator !== "undefined" && navigator.onLine === false)) { speakWithDevice(idOrText); return; }
     const mine = turn.current;
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 8000);
-    buddySpeak(childId, idOrText, mood, ctl.signal)
-      .then((blob) => { if (mine === turn.current) play(URL.createObjectURL(blob), idOrText, true); })
-      .catch(() => { if (mine === turn.current) speakWithDevice(idOrText); })
-      .finally(() => clearTimeout(timer));
+    const parts = splitForSpeech(idOrText);
+    // A long reply is spoken in pieces of a few sentences: the first starts after a second or two instead of waiting for the whole
+    // thing, and the next piece is fetched while this one plays. If a piece cannot be fetched, the rest is read by the device voice.
+    const fetchPart = (i: number) => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 12000);
+      return buddySpeak(childId, parts[i], mood, ctl.signal).finally(() => clearTimeout(timer));
+    };
+    const run = (i: number, ready: Promise<Blob>) => {
+      const next = i + 1 < parts.length ? fetchPart(i + 1) : null;
+      if (next) next.catch(() => undefined);   // a failure is handled when its turn comes
+      ready
+        .then((blob) => {
+          if (mine !== turn.current) return;
+          play(URL.createObjectURL(blob), parts.slice(i).join(" "), true, next ? () => {
+            if (mine !== turn.current) return;
+            setPending(true);
+            run(i + 1, next);
+          } : undefined);
+        })
+        .catch(() => { if (mine === turn.current) speakWithDevice(parts.slice(i).join(" ")); });
+    };
+    run(0, fetchPart(0));
   }, [enabled, childId, stop, play, speakWithDevice]);
 
   useEffect(() => onMute(stop), [stop]);

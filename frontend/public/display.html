@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
+<meta name="robots" content="noindex">
+<title>Drishti screen</title>
+<style>
+  /* Plain HTML, CSS and ES5 JavaScript on purpose: smart-TV browsers are often old.
+     Every size is in rem. The script sets the root size so the text is as large as the screen allows and still fits, whatever the
+     shape: a 16:9 TV, a 4:3 projector, a portrait tablet, an ultra-wide monitor. */
+  html { font-size: 1.2vw; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { --bg: #0b1220; --bg2: #111c36; --card: #15213b; --card2: #1b2a4a; --line: #2a3a5e; --ink: #f8fafc; --soft: #cbd5e1; --mute: #8fa0bd;
+         --brand: #8b9cff; --hint: #fcd34d; --hintbg: #2b2410; --good: #6ee7a8; --goodbg: #10291f; --bad: #fda4a4; --badbg: #2e1515;
+         background: var(--bg); background-image: radial-gradient(ellipse at 15% 0%, #1d2b55 0%, rgba(29,43,85,0) 55%), radial-gradient(ellipse at 100% 100%, #1a1f4d 0%, rgba(26,31,77,0) 50%);
+         color: var(--ink); font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased; }
+  body.light { --bg: #f6f7fb; --bg2: #ffffff; --card: #ffffff; --card2: #eef1fa; --line: #dfe4f1; --ink: #0f172a; --soft: #334155; --mute: #5b6b86;
+         --brand: #4f46e5; --hint: #92400e; --hintbg: #fff7e0; --good: #166534; --goodbg: #e8f8ee; --bad: #991b1b; --badbg: #fdecec;
+         background-image: radial-gradient(ellipse at 15% 0%, #e4e8ff 0%, rgba(228,232,255,0) 55%), radial-gradient(ellipse at 100% 100%, #ece9ff 0%, rgba(236,233,255,0) 50%); }
+  .screen { position: absolute; top: 0; right: 0; bottom: 0; left: 0; padding: 3.6vh 4.6vw; box-sizing: border-box; display: none; overflow: hidden; }
+  .screen.on { display: block; }
+  .center { text-align: center; padding-top: 10vh; }
+
+  /* brand mark, top left on every screen */
+  .brand { position: absolute; left: 4.6vw; top: 3.2vh; display: flex; align-items: center; font-size: 1.9rem; font-weight: 700; letter-spacing: 0.04rem; color: var(--ink); }
+  .brand i { display: inline-block; width: 3.2rem; height: 3.2rem; margin-right: 1rem; border-radius: 1rem; background: linear-gradient(135deg, #6366f1, #4338ca); position: relative; box-shadow: 0 0.4rem 1.4rem rgba(99,102,241,0.45); }
+  .brand i:after { content: ""; position: absolute; left: 0.7rem; top: 1.05rem; width: 1.8rem; height: 1.1rem; border: 0.22rem solid #fff; border-radius: 50%; box-sizing: border-box; }
+  .brand i:before { content: ""; position: absolute; left: 1.35rem; top: 1.4rem; width: 0.5rem; height: 0.5rem; border-radius: 50%; background: #fff; z-index: 1; }
+
+  /* pairing */
+  h1 { font-size: 3.6rem; font-weight: 700; margin: 4vh 0 1vh; color: var(--ink); letter-spacing: -0.03rem; }
+  .lead { font-size: 2.3rem; color: var(--mute); margin: 0 0 4vh; }
+  .code { display: block; margin: 2vh 0 3vh; font-size: 0; }
+  .code span { display: inline-block; width: 8.4rem; height: 11rem; line-height: 11rem; margin: 0 0.6rem; font-family: "SF Mono", Menlo, Consolas, "Courier New", monospace; font-size: 7.4rem; font-weight: 700; color: var(--ink);
+               background: var(--card); border: 0.14rem solid var(--line); border-radius: 1.6rem; box-shadow: 0 1rem 3rem rgba(0,0,0,0.28); }
+  .nm { display: inline-block; font-size: 2.2rem; color: var(--brand); background: var(--card2); border: 0.1rem solid var(--line); border-radius: 3rem; padding: 0.7rem 2rem; margin: 0 0 3vh; font-weight: 600; }
+  .nm:empty { display: none; }
+  .help { font-size: 2.2rem; line-height: 1.5; color: var(--soft); max-width: 62%; margin: 0 auto; }
+  .help b { color: var(--ink); }
+  .small { font-size: 1.7rem; color: var(--mute); margin-top: 3vh; }
+  .small:empty { display: none; }
+  .pulse { display: inline-block; width: 1.4rem; height: 1.4rem; margin-right: 1rem; border-radius: 50%; background: var(--brand); animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 0% { opacity: 0.25; transform: scale(0.8); } 50% { opacity: 1; transform: scale(1.15); } 100% { opacity: 0.25; transform: scale(0.8); } }
+
+  /* main */
+  #main { padding-top: 12vh; }
+  .top { display: flex; align-items: center; justify-content: flex-end; font-size: 1.7rem; color: var(--mute); }
+  .top .pill { font-weight: 700; letter-spacing: 0.12rem; text-transform: uppercase; color: var(--brand); background: var(--card2); border: 0.1rem solid var(--line); border-radius: 3rem; padding: 0.5rem 1.5rem; margin-right: 1.6rem; font-size: 1.5rem; }
+  .bar { position: absolute; left: 4.6vw; right: 4.6vw; top: 10vh; height: 0.5rem; border-radius: 1rem; background: var(--line); overflow: hidden; }
+  .bar div { height: 100%; width: 0; border-radius: 1rem; background: linear-gradient(90deg, #6366f1, #22d3ee); transition: width 0.6s ease; }
+  .card { background: var(--card); border: 0.1rem solid var(--line); border-radius: 2rem; padding: 2.2rem 3rem; margin-top: 2rem; box-shadow: 0 1rem 3rem rgba(0,0,0,0.22); position: relative; overflow: hidden; }
+  .card:before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 0.7rem; background: var(--brand); }
+  .qcard { margin-top: 1.2rem; }
+  .tagline { font-size: 1.5rem; font-weight: 700; letter-spacing: 0.12rem; text-transform: uppercase; margin-bottom: 1rem; }
+  .q { font-size: 4.4rem; line-height: 1.25; font-weight: 700; letter-spacing: -0.03rem; white-space: pre-wrap; word-wrap: break-word; }
+  .hintcard { background: var(--hintbg); border-color: rgba(252,211,77,0.35); }
+  .hintcard:before { background: var(--hint); }
+  .hintcard .tagline { color: var(--hint); }
+  .hint { font-size: 3.1rem; line-height: 1.4; color: var(--ink); white-space: pre-wrap; word-wrap: break-word; }
+  .markcard .tagline { color: var(--bad); }
+  .markcard:before { background: var(--bad); }
+  .markimg { display: block; max-width: 100%; max-height: 34vh; margin: 0 auto; border-radius: 1rem; background: #fff; box-shadow: 0 0.6rem 2rem rgba(0,0,0,0.3); }
+  .fb { display: inline-block; font-size: 2.6rem; font-weight: 700; margin-top: 2rem; padding: 0.8rem 2.2rem; border-radius: 3rem; border: 0.1rem solid transparent; }
+  .fb.good, .fb.done { color: var(--good); background: var(--goodbg); border-color: rgba(110,231,168,0.35); }
+  .fb.check { color: var(--hint); background: var(--hintbg); border-color: rgba(252,211,77,0.35); }
+  .fb.wrong, .fb.help { color: var(--bad); background: var(--badbg); border-color: rgba(253,164,164,0.35); }
+  .anscard { background: var(--goodbg); border-color: rgba(110,231,168,0.35); }
+  .anscard:before { background: var(--good); }
+  .anscard .tagline { color: var(--good); }
+  .ans { font-size: 3.4rem; font-weight: 800; color: var(--good); white-space: pre-wrap; word-wrap: break-word; }
+  .steps { list-style: none; counter-reset: s; font-size: 2.3rem; color: var(--soft); margin: 1.2rem 0 0; padding: 0; line-height: 1.4; }
+  .steps li { counter-increment: s; position: relative; padding-left: 3.6rem; margin-top: 0.8rem; }
+  .steps li:before { content: counter(s); position: absolute; left: 0; top: 0.15rem; width: 2.6rem; height: 2.6rem; line-height: 2.6rem; text-align: center; font-size: 1.5rem; font-weight: 700; border-radius: 50%; background: var(--good); color: var(--bg); }
+  .calm { position: absolute; left: 0; right: 0; bottom: 3vh; text-align: center; font-size: 2rem; color: var(--mute); }
+  .focus .q { font-size: 5.2rem; }
+  #main.focus { padding-bottom: 10vh; }
+  .dot { position: absolute; right: 1.6rem; top: 1.6rem; width: 1.1rem; height: 1.1rem; border-radius: 50%; background: #22c55e; z-index: 5; box-shadow: 0 0 0 0.35rem rgba(34,197,94,0.2); }
+  .dot.off { background: #ef4444; box-shadow: 0 0 0 0.35rem rgba(239,68,68,0.2); }
+  .hide { display: none; }
+  .ctl { position: fixed; right: 1.6rem; bottom: 1.6rem; z-index: 6; display: none; }
+  .ctl.show { display: block; }
+  .ctl button { font-size: 1.5rem; padding: 0.8rem 1.5rem; margin-left: 0.8rem; border-radius: 3rem; border: 0.1rem solid var(--line); background: var(--card2); color: var(--soft); cursor: pointer; }
+  .tag { position: fixed; left: 50%; top: 1.2rem; transform: translateX(-50%); z-index: 6; font-size: 1.5rem; color: var(--mute); }
+  body.idle-cursor { cursor: none; }
+</style>
+</head>
+<body>
+<span id="dot" class="dot off" title="Connection"></span>
+<div id="ctl" class="ctl" style="display:none"><button id="themeBtn" type="button">Light / dark</button><button id="fsBtn" type="button">Full screen</button></div>
+<div id="tag" class="tag hide"></div>
+
+<div id="pair" class="screen center">
+  <div class="brand"><i></i>Drishti</div>
+  <h1>Show Drishti on this screen</h1>
+  <p class="lead">Connect your phone to start.</p>
+  <div id="code" class="code"></div>
+  <div id="nm" class="nm"></div>
+  <p class="help">On the phone, open Drishti, start the phone stand, and under <b>Show on a bigger screen</b> tap this screen's name, or type the code.</p>
+  <p id="expires" class="small"></p>
+  <p class="small">Tip: press F or double-click for full screen. Press T for a light screen in a bright room.</p>
+</div>
+
+<div id="idle" class="screen center">
+  <div class="brand"><i></i>Drishti</div>
+  <h1 style="margin-top:22vh"><span class="pulse"></span><span id="idleText">Waiting for the phone…</span></h1>
+  <p class="small">Nothing from the child's work is kept on this screen.</p>
+</div>
+
+<div id="main" class="screen">
+  <div class="brand"><i></i>Drishti</div>
+  <div class="bar"><div id="barFill"></div></div>
+  <div class="top"><span id="mode" class="pill"></span><span id="pos"></span></div>
+  <div class="card qcard"><div id="q" class="q"></div></div>
+  <div id="hintCard" class="card hintcard hide"><div class="tagline" id="hintLabel">Hint</div><div class="hint" id="hint"></div></div>
+  <div id="markCard" class="card markcard hide"><div class="tagline">Look here</div><img id="markImg" class="markimg" alt="The child's page with the spot to check circled in red"></div>
+  <div id="fb" class="fb hide"></div>
+  <div id="ansCard" class="card anscard hide"><div class="tagline">The answer</div><div id="ans" class="ans"></div><ol id="steps" class="steps"></ol></div>
+  <div id="calm" class="calm hide">Take your time. Write on your paper.</div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var BASE = "/api/backend";
+  var EMBED = /[?&]embed=1\b/.test(location.search);
+  var secret = null, after = 0, active = false, countdown = null, lastAge = null, lastAt = 0, lastJ = null;
+  var $ = function (id) { return document.getElementById(id); };
+  if (!EMBED) { $("ctl").style.display = ""; }
+
+  var BASE_CLASS = { pair: "screen center", idle: "screen center", main: "screen" };
+  function show(name, extra) {
+    for (var id in BASE_CLASS) { if (BASE_CLASS.hasOwnProperty(id)) { $(id).className = BASE_CLASS[id] + (id === name ? " on" + (extra || "") : ""); } }
+  }
+  function conn(ok) { $("dot").className = "dot" + (ok ? "" : " off"); }
+
+  function call(method, path, auth, cb) {
+    var x = new XMLHttpRequest();
+    x.open(method, BASE + path, true);
+    if (auth && secret) { x.setRequestHeader("Authorization", "Bearer " + secret); }
+    x.timeout = 40000;
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) { return; }
+      var j = null;
+      try { j = x.responseText ? JSON.parse(x.responseText) : null; } catch (e) { j = null; }
+      cb(x.status, j);
+    };
+    x.ontimeout = function () { cb(0, null); };
+    x.onerror = function () { cb(0, null); };
+    x.send(null);
+  }
+
+
+  // ── Fit: make the text as large as the screen allows, whatever its shape, and never cut off.
+  var fitTimer = null;
+  function unit() {
+    var w = window.innerWidth || document.documentElement.clientWidth, h = window.innerHeight || document.documentElement.clientHeight;
+    return Math.min(w / 100, (h * 1.7778) / 100);          // the smaller of "a hundredth of the width" and "a hundredth of a 16:9 screen of this height"
+  }
+  function applyScale(u, k) { document.documentElement.style.fontSize = (u * k) + "px"; }
+  function fit() {
+    var m = $("main"), u = unit();
+    if (m.className.indexOf(" on") < 0) { applyScale(u, 1); return; }
+    var lo = 0.3, hi = 1.8, i;
+    for (i = 0; i < 9; i++) {                              // the largest scale at which everything still fits
+      var mid = (lo + hi) / 2; applyScale(u, mid);
+      if (m.scrollHeight > m.clientHeight + 1) { hi = mid; } else { lo = mid; }
+    }
+    applyScale(u, lo);
+  }
+  function refit() { if (fitTimer) { clearTimeout(fitTimer); } fitTimer = setTimeout(fit, 120); }
+  window.addEventListener("resize", refit);
+
+  // ── Full screen and theme
+  var de = document.documentElement;
+  var canFs = !!(de.requestFullscreen || de.webkitRequestFullscreen || de.mozRequestFullScreen || de.msRequestFullscreen);
+  function inFs() { return !!(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement); }
+  function toggleFs() {
+    if (!canFs) { return; }
+    if (inFs()) { var x = document.exitFullscreen || document.webkitExitFullscreen || document.mozCancelFullScreen || document.msExitFullscreen; if (x) { x.call(document); } }
+    else { var r = de.requestFullscreen || de.webkitRequestFullscreen || de.mozRequestFullScreen || de.msRequestFullscreen; if (r) { try { var p = r.call(de); if (p && p.catch) { p.catch(function () {}); } } catch (e) {} } }
+  }
+  function toggleTheme() { document.body.className = document.body.className.indexOf("light") >= 0 ? document.body.className.replace(/\s*light/, "") : document.body.className + " light"; }
+  var hideTimer = null;
+  function showControls() {
+    var c = $("ctl"); c.className = "ctl show"; document.body.className = document.body.className.replace(/\s*idle-cursor/, "");
+    $("fsBtn").style.display = canFs ? "" : "none"; $("fsBtn").textContent = inFs() ? "Exit full screen" : "Full screen";
+    if (hideTimer) { clearTimeout(hideTimer); }
+    hideTimer = setTimeout(function () { c.className = "ctl"; if (inFs()) { document.body.className += " idle-cursor"; } }, 3000);
+  }
+  ["fullscreenchange", "webkitfullscreenchange", "mozfullscreenchange", "MSFullscreenChange"].forEach(function (n) { document.addEventListener(n, function () { refit(); showControls(); }); });
+  document.addEventListener("mousemove", showControls); document.addEventListener("touchstart", showControls); document.addEventListener("click", showControls);
+  document.addEventListener("dblclick", toggleFs);
+  $("fsBtn").onclick = function (e) { e.stopPropagation(); toggleFs(); }; $("themeBtn").onclick = function (e) { e.stopPropagation(); toggleTheme(); };
+  document.addEventListener("keydown", function (e) {
+    var k = (e.key || "").toLowerCase();
+    if (k === "f") { toggleFs(); } else if (k === "t") { toggleTheme(); } else if (demo && k >= "1" && k <= String(DEMOS.length)) { demoStep = parseInt(k, 10) - 1; demoHeld = true; demoShow(); }
+  });
+  if (/[?&]theme=light/.test(window.location.search)) { toggleTheme(); }
+  showControls();
+
+  // ── Demo: ?demo=1 shows sample screens with no phone and no child data, to check a TV or projector (size, glare, full screen).
+  var demo = /[?&]demo=1/.test(window.location.search), demoStep = 0, demoHeld = false;
+  var DEMO_Q = { id: "d", text: "A shop sells pencils in packs of 12. Riya buys 7 packs and gives away 29 pencils. How many pencils does she have left? Show every step.", position: 3, total: 8 };
+  var LONG = "You said the shop sells pencils in packs of 12. Good. Let us use that. If Riya buys 1 pack she has 12 pencils. If she buys 2 packs she has 24. Can you see a pattern? Write the multiplication that gives the pencils in 7 packs, then work it out on your paper, one small step at a time. When you have the total, think about what giving away 29 does to it: do we add or take away? Try saying the whole story aloud first: Riya has so many pencils, then gives away some, so she has fewer. Which number is bigger, the pencils she has or the pencils she gives away? Think about that before you subtract. Take your time and write each step. If a step feels hard, split it into two smaller ones and do them one after the other. You are doing well. Keep the numbers lined up in columns so the tens and ones do not get mixed up.";
+  var DEMOS = [
+    { mode: "homework", view: "focus", question: DEMO_Q, hint: null, feedback: null, answer: null },
+    { mode: "homework", view: "question", question: DEMO_Q, hint: { text: "Start with the packs: 7 packs of 12. What is 7 x 12?", round: 2, of: 4 }, feedback: { text: "Let us work it out together", tone: "check" }, answer: null },
+    { mode: "homework", view: "question", question: DEMO_Q, hint: null, feedback: { text: "You got it!", tone: "done" }, answer: null },
+    { mode: "homework", view: "question", question: DEMO_Q, hint: null, feedback: null, answer: { answer: "55 pencils", steps: ["7 x 12 = 84", "84 - 29 = 55", "So Riya has 55 pencils left."] } },
+    { mode: "homework", view: "question", question: DEMO_Q, hint: { text: "You said the shop sells pencils in packs of 12. Good. If Riya buys 7 packs, multiply 7 by 12 to count all her pencils. Write that sum on your paper. What do you get?", round: 3, of: 4 }, feedback: { text: "Let us work it out together", tone: "check" }, answer: null },
+    // Longest content the server accepts (question 1000 characters, hint 1500, feedback 600): it must still fit, however small the text gets.
+    { mode: "homework", view: "question", question: { id: "w", text: new Array(19).join("Read this long question carefully, then answer. ").slice(0, 1000), position: 8, total: 8 },
+      hint: { text: new Array(14).join(LONG).slice(0, 1500), round: 4, of: 4 }, feedback: { text: new Array(60).join("Keep going. ").slice(0, 600), tone: "check" }, answer: null }
+  ];
+  function demoShow() { render({ state: DEMOS[demoStep], stale: false }); $("tag").className = "tag"; $("tag").textContent = "Demo screen " + (demoStep + 1) + " of " + DEMOS.length + " (keys 1 to " + DEMOS.length + ")"; }
+
+  // A hint on a TV is read from across the room: keep it to a few short lines, one sentence each. The full hint stays on the phone.
+  function tvHint(text) {
+    var raw = String(text).replace(/\s+/g, " ").match(/[^.?!]+[.?!]+["')\]]*|[^.?!]+$/g) || [String(text)];
+    var parts = [], i, carry = "";
+    for (i = 0; i < raw.length; i++) {                      // a tiny sentence ("Good.") joins the next one
+      var p = carry + raw[i].replace(/^\s+|\s+$/g, ""); carry = "";
+      if (!p) { continue; }
+      if (p.length < 22 && i < raw.length - 1) { carry = p + " "; } else { parts.push(p); }
+    }
+    if (carry) { parts.push(carry.replace(/\s+$/g, "")); }
+    var fromEnd = /\?["')\]]*$/.test(parts[parts.length - 1] || "");   // a closing question is the part the child must answer: always keep it
+    var out = [], n = 0, k = fromEnd ? parts.length - 1 : 0;
+    while (k >= 0 && k < parts.length) {
+      var q = parts[k];
+      if (out.length >= 1 && (out.length >= 3 || n + q.length > 230)) { break; }
+      if (fromEnd) { out.unshift(q); k--; } else { out.push(q); k++; }
+      n += q.length;
+    }
+    return { text: out.join("\n"), more: out.length < parts.length };
+  }
+  function clearAll() {            // nothing of the child's work stays on screen
+    $("q").textContent = ""; $("hint").textContent = ""; $("ans").textContent = ""; $("steps").innerHTML = ""; $("fb").textContent = "";
+    $("hintCard").className = "card hintcard hide"; $("markCard").className = "card markcard hide"; $("markImg").removeAttribute("src"); $("ansCard").className = "card anscard hide"; $("barFill").style.width = "0"; $("fb").className = "fb hide"; $("calm").className = "calm hide";
+  }
+
+  function setCode(c) {             // one tile per digit
+    var el = $("code"); el.innerHTML = "";
+    for (var i = 0; i < c.length; i++) { var sp = document.createElement("span"); sp.textContent = c.charAt(i); el.appendChild(sp); }
+  }
+  // Launched from a phone with Chrome's Cast button (Presentation API): the phone keeps its own page and camera, this page is the big screen.
+  var castConns = [], lastCode = "";
+  function sendCast() { for (var i = 0; i < castConns.length; i++) { try { if (lastCode) castConns[i].send(JSON.stringify({ type: "drishti-pair", code: lastCode })); } catch (e) {} } }
+  try {
+    if (window.navigator.presentation && navigator.presentation.receiver) {
+      navigator.presentation.receiver.connectionList.then(function (list) {
+        var add = function (c) { castConns.push(c); try { c.onmessage = function () { sendCast(); }; } catch (e) {} sendCast(); };
+        for (var i = 0; i < list.connections.length; i++) add(list.connections[i]);
+        list.onconnectionavailable = function (ev) { add(ev.connection); };
+      });
+    }
+  } catch (e) {}
+  function pair() {
+    active = false; secret = null; after = 0; clearAll(); show("pair"); fit();
+    call("POST", "/display/pairing", false, function (status, j) {
+      if (status !== 200 || !j) { conn(false); setTimeout(pair, 3000); return; }
+      conn(true); secret = j.secret; setCode(j.code); $("nm").textContent = j.label ? "This screen is called " + j.label : "";
+      // Embedded in the phone's own Cast view: hand the code to the page that hosts us, which claims it. Nobody types anything.
+      if (EMBED && window.parent !== window) { try { window.parent.postMessage({ type: "drishti-pair", code: j.code }, location.origin); } catch (e) {} } lastCode = j.code; sendCast(); startCountdown(j.expires_in);
+      poll();
+    });
+  }
+  function startCountdown(sec) {
+    if (countdown) { clearInterval(countdown); }
+    var left = sec;
+    var tick = function () { $("expires").textContent = left > 0 ? "This code works for " + Math.floor(left / 60) + ":" + (left % 60 < 10 ? "0" : "") + (left % 60) + " more." : ""; left -= 1; };
+    tick(); countdown = setInterval(tick, 1000);
+  }
+
+  function render(j) {
+    var s = j.state || {};
+    if (j.stale || s.view === "ended" || s.view === "waiting" || !s.question) {
+      clearAll();
+      $("idleText").textContent = s.view === "ended" ? "This session has finished." : "Waiting for the phone…";
+      show("idle"); fit(); return;
+    }
+    if (countdown) { clearInterval(countdown); countdown = null; }
+    show("main", s.view === "focus" ? " focus" : "");
+    var modes = { homework: "Homework", guided: "Learning", challenge: "Challenge", assessment: "Assessment", revision: "Revision" };
+    $("mode").textContent = modes[s.mode] || "Homework";
+    $("pos").textContent = s.question.position && s.question.total ? "Question " + s.question.position + " of " + s.question.total : "";
+    $("barFill").style.width = s.question.position && s.question.total ? Math.round(100 * s.question.position / s.question.total) + "%" : "0";
+    $("q").textContent = s.question.text;
+    var h = s.hint;
+    var th = h ? tvHint(h.text) : null;
+    $("hint").textContent = th ? th.text : "";
+    $("hintLabel").textContent = (h && h.round && h.of ? "Hint " + h.round + " of " + h.of : "Hint") + (th && th.more ? "  ·  more on the phone" : "");
+    $("hintCard").className = "card hintcard" + (h ? "" : " hide");
+    var m = s.mark;
+    if (m && /^data:image\/jpeg;base64,/.test(m.image)) { $("markImg").src = m.image; $("markCard").className = "card markcard"; } else { $("markImg").removeAttribute("src"); $("markCard").className = "card markcard hide"; }
+    var f = s.feedback;
+    $("fb").textContent = f ? f.text : "";
+    $("fb").className = f ? "fb " + f.tone : "fb hide";
+    var a = s.answer;
+    $("ans").textContent = a ? a.answer : "";
+    var st = $("steps"); st.innerHTML = "";
+    if (a && a.steps) { for (var i = 0; i < a.steps.length; i++) { var li = document.createElement("li"); li.textContent = a.steps[i]; st.appendChild(li); } }
+    $("ansCard").className = "card anscard" + (a ? "" : " hide");
+    $("calm").className = "calm" + (s.view === "focus" ? "" : " hide");
+    fit();
+  }
+
+  function poll() {
+    if (!secret) { return; }
+    var path = "/display/events?after=" + after + "&wait=" + (active ? 25 : 0);
+    call("GET", path, true, function (status, j) {
+      if (status === 401) { conn(true); pair(); return; }                 // cut off: clear and ask for a new code
+      if (status !== 200 || !j) { conn(false); clearAll(); show("idle"); $("idleText").textContent = "Reconnecting…"; setTimeout(poll, 2000); return; }
+      conn(true);
+      if (j.status === "expired") { pair(); return; }
+      if (j.status === "waiting") { setTimeout(poll, 1500); return; }
+      active = true; after = j.seq; lastJ = j; lastAge = j.phone_age_s; lastAt = new Date().getTime(); render(j);
+      setTimeout(poll, 300);
+    });
+  }
+
+  // Belt and braces: if the phone has not been heard from for 30 seconds by our own clock, clear the child's work whatever the network does.
+  setInterval(function () {
+    if (!active || !lastJ || lastAge === null) { return; }
+    var age = lastAge + (new Date().getTime() - lastAt) / 1000;
+    if (age > 30 && !lastJ.stale) { lastJ.stale = true; render(lastJ); }
+  }, 1000);
+
+  if (demo) {
+    $("dot").className = "dot";
+    demoShow();
+    setInterval(function () { if (!demoHeld) { demoStep = (demoStep + 1) % DEMOS.length; demoShow(); } }, 7000);
+  } else { pair(); }
+  fit();
+})();
+</script>
+</body>
+</html>

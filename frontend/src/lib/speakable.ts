@@ -60,7 +60,7 @@ export function speakable(text: string): string {
     .replace(/\s*\/\s*/g, " over ").replace(/\s*\*\s*/g, " times ").replace(/(\d)\s*x\s*(\d)/g, "$1 times $2")
     .replace(/\s*=\s*/g, " equals ").replace(/\s+-\s+/g, " minus ").replace(/\s*\+\s*/g, ", plus, ")
     .replace(/(\d)\s*°\s*C\b/g, "$1 degrees Celsius").replace(/\s*%/g, " percent");
-  // Breathing room: a pause after sentences and after a colon so it never runs on.
-  t = t.replace(/([.?!])\s+/g, "$1 … ").replace(/:\s+/g, ": … ").replace(/,(\s*,)+/g, ",").replace(/\s+/g, " ").replace(/\s+,/g, ",");
+  // Tidy only. The voice makes its own natural pauses at full stops and commas, so no artificial pause marks are added.
+  t = t.replace(/,(\s*,)+/g, ",").replace(/\s+/g, " ").replace(/\s+,/g, ",");
   return t.trim();
 }

@@ -1,0 +1,62 @@
+import asyncio
+
+from app.ocr import practice_engine as pe
+
+
+def test_skeleton_tells_plus_from_times():
+    assert pe.math_skeleton("3 x 13 = 39") != pe.math_skeleton("3 + 13 = 26")
+    assert pe.math_skeleton("3 × 13") == pe.math_skeleton("3*13")
+
+
+def test_subsequence_check_catches_corrected_reading():
+    first = pe.math_skeleton("3 x 13") + pe.math_skeleton("= 39")
+    blind = pe.math_skeleton("3+13") + pe.math_skeleton("=26")
+    assert not pe._is_subsequence(first, blind)
+    assert pe._is_subsequence(pe.math_skeleton("3 + 13") + pe.math_skeleton("= 26"), blind)
+
+
+def test_verify_flags_disagreement(monkeypatch):
+    async def blind(img, key, model="gpt-4o", timeout_sec=30):
+        return ["3+13", "=26"]
+    monkeypatch.setattr(pe, "blind_page_read", blind)
+    ex = {"steps": [{"text": "3 x 13"}, {"text": "= 39"}], "overall_confidence": 0.95}
+    out = asyncio.run(pe.verify_steps(None, ex, "k"))
+    assert out["overall_confidence"] <= 0.3 and out["steps_disagreed"] and out["empty_reason"] == "illegible"
+    ok = {"steps": [{"text": "3 + 13"}, {"text": "= 26"}], "overall_confidence": 0.95}
+    out = asyncio.run(pe.verify_steps(None, ok, "k"))
+    assert out["overall_confidence"] == 0.95 and out["steps"][0]["verified"] is True
+
+
+def test_ink_lines_finds_each_written_line():
+    import numpy as np, cv2
+    img = np.full((600, 900, 3), 225, np.uint8)
+    cv2.putText(img, "3 + 13", (300, 200), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (30, 20, 20), 6)
+    cv2.putText(img, "= 26", (300, 400), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (30, 20, 20), 6)
+    lines = pe.ink_lines(img, [200, 200, 800, 800])
+    assert len(lines) == 2 and lines[0][1] < lines[1][1]
+    assert pe.nearest_line(lines, [300, 600, 700, 700]) == lines[1]
+
+
+def test_cell_box_reads_labels():
+    assert pe._cell_box(["E3", "F3", "G4"]) == [400.0, 200.0, 700.0, 400.0]
+    assert pe._cell_box(["zz"]) is None
+
+
+def test_crop_matches_requires_the_steps_text():
+    from app.services.practice_service import _crop_matches
+    assert _crop_matches("3 + 13", ["3+13"])
+    assert not _crop_matches("3 + 13", ["=26"])
+    assert _crop_matches("Photosynthesis makes food", ["photosynthesis makes food"])
+
+
+def test_writing_tilt_and_rotate_expand():
+    import cv2
+    import numpy as np
+    img = np.full((400, 700, 3), 235, np.uint8)
+    for i, word in enumerate(("3 + 13", "= 26")):
+        cv2.putText(img, word, (120, 140 + i * 130), cv2.FONT_HERSHEY_SIMPLEX, 2.6, (40, 30, 30), 7)
+    tilted = pe.rotate_expand(img, 12)
+    assert tilted.shape[0] > img.shape[0] and tilted.shape[1] > img.shape[1]    # grown, nothing cut off
+    mask = pe._ink_mask(tilted, [0, 0, 1000, 1000], pad=0)
+    assert mask is not None
+    assert abs(pe.writing_tilt(mask) + 12) <= 3                                 # told to turn about -12 to level it

@@ -29,7 +29,15 @@ const nextConfig: NextConfig = {
         source: "/api/backend/:path*",
         destination: `${BACKEND_URL}/v1/:path*`,
       },
+      // The second-screen receiver (a TV or laptop) is one plain static page, so old TV browsers can run it.
+      { source: "/display", destination: "/display.html" },
+      { source: "/tv", destination: "/display.html" },   // the short address to type on a TV
     ];
+  },
+
+  // The receiver shows a child's work: never let a browser or proxy keep a copy.
+  async headers() {
+    return [{ source: "/display.html", headers: [{ key: "Cache-Control", value: "no-store" }] }];
   },
 
   // Pin Turbopack root (resolved relative to this file, so it works on any machine)

@@ -41,9 +41,12 @@ def create_guardian_token(guardian_id: uuid.UUID) -> str:
     return _encode({"sub": str(guardian_id), "role": "guardian"}, timedelta(minutes=get_settings().jwt_expiry_minutes))
 
 
-def create_device_token(parent_id: uuid.UUID) -> str:
-    """A family tablet: can list its family's children and start their homework, nothing else."""
-    return _encode({"sub": str(parent_id), "role": "device"}, DEVICE_TOKEN_TTL)
+def create_device_token(parent_id: uuid.UUID, device_id: uuid.UUID | None = None) -> str:
+    """A family tablet: can list its family's children and start their homework, nothing else. With a device id it can be cut off by itself."""
+    claims = {"sub": str(parent_id), "role": "device"}
+    if device_id is not None:
+        claims["did"] = str(device_id)
+    return _encode(claims, DEVICE_TOKEN_TTL)
 
 
 def create_station_token(station_id: uuid.UUID, session_id: uuid.UUID) -> str:
