@@ -60,3 +60,31 @@ def test_writing_tilt_and_rotate_expand():
     mask = pe._ink_mask(tilted, [0, 0, 1000, 1000], pad=0)
     assert mask is not None
     assert abs(pe.writing_tilt(mask) + 12) <= 3                                 # told to turn about -12 to level it
+
+
+def test_trig_steps_do_not_crash_the_step_checker():
+    from app.ocr import practice_engine as pe
+    from app.services import practice_service as ps
+
+    assert pe.check_step_transformation("1 - cos 2x = 2 sin^2 x", "Limit = 2 x (sin x / x)^2") is None
+    ps.run_gate_d(["1 - cos 2x = 2 sin^2 x", "Limit = 2 x (sin x / x)^2", "= 2 x 1"], None)  # must not raise
+
+
+def test_empty_blind_read_does_not_reject_the_first_reading(monkeypatch):
+    import asyncio
+
+    import numpy as np
+
+    from app.ocr import practice_engine as pe
+
+    calls = []
+
+    async def empty(*a, **k):
+        calls.append(1)
+        return []
+
+    monkeypatch.setattr(pe, "blind_page_read", empty)
+    ext = {"steps": [{"text": "3 x 13 = 39"}], "overall_confidence": 0.95}
+    out = asyncio.run(pe.verify_steps(np.zeros((10, 10, 3), np.uint8), ext, "key"))
+    assert out["overall_confidence"] == 0.95 and not out.get("steps_disagreed")
+    assert len(calls) == 2  # retried once

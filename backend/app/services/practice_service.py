@@ -217,10 +217,13 @@ def run_gate_d(step_texts: list[str], prev_step_text: str | None) -> dict | None
     """
     best_valid = None
     for i in range(1, len(step_texts)):
-        result = (
-            practice_engine.check_step_transformation(step_texts[i - 1], step_texts[i])
-            or practice_engine.check_bare_expression_equality(step_texts[i - 1], step_texts[i])
-        )
+        try:
+            result = (
+                practice_engine.check_step_transformation(step_texts[i - 1], step_texts[i])
+                or practice_engine.check_bare_expression_equality(step_texts[i - 1], step_texts[i])
+            )
+        except Exception:  # a maths parser quirk must never fail the attempt; the AI checks this pair instead
+            result = None
         if result is None:
             continue
         result["step_index"] = i

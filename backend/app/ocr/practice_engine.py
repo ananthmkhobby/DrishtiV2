@@ -1284,7 +1284,9 @@ async def verify_steps(image_bgr: np.ndarray, extraction: dict, api_key: str, mo
     if not api_key or not any(ch.isdigit() for ch in first):
         return extraction
     lines = await blind_page_read(image_bgr, api_key, model)
-    if lines is None:
+    if lines == []:  # an empty answer is a failed read, not a disagreement: ask once more
+        lines = await blind_page_read(image_bgr, api_key, model)
+    if not lines:  # still nothing: there is no second opinion to compare, so the first reading stands (unverified)
         return extraction
     blind = "".join(math_skeleton(x) for x in lines)
     extraction["blind_lines"] = lines
@@ -1666,6 +1668,10 @@ def check_step_transformation(prev_step_text: str, curr_step_text: str) -> dict 
 
     prev_lhs, prev_rhs = prev
     curr_lhs, curr_rhs = curr
+    # Text like "1 - cos 2x = 2 sin^2 x" can parse "cos"/"sin" as the function CLASS rather than an expression; that is not an
+    # equation we can compare, so defer to the AI rather than crash the whole attempt.
+    if not all(isinstance(e, sympy.Basic) for e in (prev_lhs, prev_rhs, curr_lhs, curr_rhs)):
+        return None
     prev_vars = prev_lhs.free_symbols | prev_rhs.free_symbols
     curr_vars = curr_lhs.free_symbols | curr_rhs.free_symbols
     shared_vars = prev_vars & curr_vars
