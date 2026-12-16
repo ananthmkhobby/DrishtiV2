@@ -8,11 +8,10 @@ within a minute. A question that gets no key behaves exactly as before.
 """
 import asyncio
 import logging
+import re
 import uuid
 
 from sqlalchemy import select
-
-import re
 
 from app.models.practice_question import PracticeQuestion
 from app.models.textbook import Textbook
@@ -66,13 +65,77 @@ def clean_keys(raw: object, count: int) -> dict[int, dict]:
     return out
 
 
-async def generate_keys(questions: list[str], subject: str | None, grade: str | None, context: str, api_key: str) -> dict[int, dict]:
+COMPETITIVE = ("JEE", "IIT", "NEET", "OLYMPIAD")
+UNVERIFIED_NOTE = "This answer was worked out by an AI and may be wrong. Please check it with your teacher or an answer book."
+
+
+def competitive(grade: str | None, subject: str | None = None) -> bool:
+    """JEE-level work, where one AI pass is not trustworthy: an exam name in the grade, or class 11 and above."""
+    g = (grade or "").upper()
+    if any(x in g for x in COMPETITIVE):
+        return True
+    m = re.search(r"\d+", g)
+    return bool(m and int(m.group()) >= 11)
+
+
+def is_unverified(question) -> bool:
+    return isinstance(question.final_answer, dict) and question.final_answer.get("verified") is False
+
+
+def final_dict(k: dict, grade: str | None, subject: str | None) -> dict:
+    """What to store as the question's final_answer. At competitive level an AI-made key is marked unverified, with how many runs agreed."""
+    out: dict = {"text": k["final"]}
+    if competitive(grade, subject):
+        out["verified"] = False
+        if k.get("agreement"):
+            out["agreement"] = k["agreement"]
+    return out
+
+
+_NUM = re.compile(r"-?\d+(?:\.\d+)?(?:/\d+)?")
+
+
+def _same(a: str, b: str) -> bool:
+    na, nb = _NUM.findall(a), _NUM.findall(b)
+    if na and nb:
+        return na[:len(nb)] == nb[:len(na)]   # "13/5 (2.6)" and "13/5" are the same answer
+    squash = lambda t: re.sub(r"[^a-z0-9]", "", t.lower())
+    return squash(a) == squash(b)
+
+
+async def generate_keys(questions: list[str], subject: str | None, grade: str | None, context: str, api_key: str, votes: int = 1) -> dict[int, dict]:
+    """With votes > 1 the keys are made that many times and a question only keeps a key when a majority of runs gave the same final answer
+    (recorded as k["agreement"], for example "2/3"). One AI pass is wrong on hard questions often enough that it must not stand alone."""
     from app.services.practice_service import _call_generate_llm
 
     if not questions or not api_key:
         return {}
-    data = await _call_generate_llm(_SYSTEM, _prompt(questions, subject, grade, context), api_key, 90)
-    return clean_keys(data, len(questions))
+
+    async def once() -> dict[int, dict]:
+        data = await _call_generate_llm(_SYSTEM, _prompt(questions, subject, grade, context), api_key, 90)
+        return clean_keys(data, len(questions))
+
+    if votes <= 1:
+        return await once()
+    runs = [r for r in await asyncio.gather(*(once() for _ in range(votes)), return_exceptions=True) if isinstance(r, dict)]
+    need = votes // 2 + 1
+    out: dict[int, dict] = {}
+    for i in range(1, len(questions) + 1):
+        groups: list[list[dict]] = []
+        for r in runs:
+            k = r.get(i)
+            if not k:
+                continue
+            for g in groups:
+                if _same(g[0]["final"], k["final"]):
+                    g.append(k)
+                    break
+            else:
+                groups.append([k])
+        best = max(groups, key=len, default=None)
+        if best and len(best) >= need:
+            out[i] = {**best[0], "agreement": f"{len(best)}/{votes}"}
+    return out
 
 
 async def fill_keys(homework_id: uuid.UUID, context: str, api_key: str, subject: str | None = None, grade: str | None = None) -> int:
@@ -88,14 +151,14 @@ async def fill_keys(homework_id: uuid.UUID, context: str, api_key: str, subject:
             qs = [q for q in qs if not q.final_answer and not q.expected_solution_graph]   # filtered here: a JSON column's None can be stored as JSON null
             if not qs:
                 return 0
-            keys = await generate_keys([q.text for q in qs], subject, grade, context, api_key)
+            keys = await generate_keys([q.text for q in qs], subject, grade, context, api_key, votes=3 if competitive(grade, subject) else 1)
             for i, q in enumerate(qs, 1):
                 k = keys.get(i)
                 if not k:
                     continue
                 q.answer_domain = k["domain"]
                 q.expected_solution_graph = [{"label": "from the textbook", "steps": [{"step": s, "description": None} for s in k["steps"]]}]
-                q.final_answer = {"text": k["final"]}
+                q.final_answer = final_dict(k, grade, subject)
                 q.known_misconceptions = [{"code": f"key-{n + 1}", "description": m} for n, m in enumerate(k["mistakes"])]
             await db.commit()
             log.info("answer keys: %d of %d written for homework %s", len(keys), len(qs), homework_id)
@@ -134,7 +197,7 @@ def book_context(books: list[Textbook], question_text: str, pages: int = 3) -> s
     return "\n".join((b.pages_text or [])[max(0, i - 1):i + pages - 1])
 
 
-async def ensure_key(db, question: PracticeQuestion, parent_id: uuid.UUID | None, api_key: str) -> bool:
+async def ensure_key(db, question: PracticeQuestion, parent_id: uuid.UUID | None, api_key: str, grade: str | None = None) -> bool:
     """Make sure this question has an answer key, writing one now if it has none. True when it has a key afterwards.
     Used when the background job has not reached it yet, or the question did not come from a book at all."""
     if question.final_answer or question.expected_solution_graph:
@@ -143,13 +206,14 @@ async def ensure_key(db, question: PracticeQuestion, parent_id: uuid.UUID | None
         return False
     books = list((await db.execute(select(Textbook).where(Textbook.parent_id == parent_id))).scalars()) if parent_id else []
     books = [b for b in books if not question.subject or not b.subject or b.subject.lower()[:4] == question.subject.lower()[:4]]
-    keys = await generate_keys([question.text], question.subject, None, book_context(books, question.text), api_key)
+    keys = await generate_keys([question.text], question.subject, grade, book_context(books, question.text), api_key,
+                               votes=3 if competitive(grade, question.subject) else 1)
     k = keys.get(1)
     if not k:
         return False
     question.answer_domain = k["domain"]
     question.expected_solution_graph = [{"label": "worked out by the AI", "steps": [{"step": x, "description": None} for x in k["steps"]]}]
-    question.final_answer = {"text": k["final"]}
+    question.final_answer = final_dict(k, grade, question.subject)
     question.known_misconceptions = [{"code": f"key-{n + 1}", "description": m} for n, m in enumerate(k["mistakes"])]
     await db.commit()
     return True

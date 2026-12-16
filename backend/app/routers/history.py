@@ -171,6 +171,7 @@ async def history_detail(child_id: uuid.UUID, homework_id: uuid.UUID, db: DB, p:
             "my_steps": mine,
             # the answer and the idea behind it are only shown once the child has finished the question
             "answer": ((q.final_answer or {}).get("text") if finished else None),
+            "answer_verified": not (isinstance(q.final_answer, dict) and q.final_answer.get("verified") is False),
             "review": ({"mistake": review.get("conceptual_error"), "full_answer": review.get("perfect_answer"), "tip": review.get("tip")}
                        if isinstance(review, dict) else None),
             "struggled_with": sorted({titles.get(a.misconception_code, a.misconception_code) for a in seq if a.misconception_code}),

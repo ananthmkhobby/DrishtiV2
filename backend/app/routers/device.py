@@ -101,7 +101,8 @@ def build_screen(progress: dict, attempts: list, question=None, note: str | None
         graph = question.expected_solution_graph or []
         steps = [x.get("step") for x in (graph[0].get("steps") if graph else []) if x.get("step")]
         screen.update(
-            tone="done", headline="Here's the answer", detail=(question.final_answer or {}).get("text") or "",
+            tone="done", headline="Here's the answer", detail=((question.final_answer or {}).get("text") or "") + (
+                "  (An AI worked this out, so please check it.)" if isinstance(question.final_answer, dict) and question.final_answer.get("verified") is False else ""),
             steps=[{"text": s, "mark": "ok"} for s in steps],
         )
     elif shown is not None:

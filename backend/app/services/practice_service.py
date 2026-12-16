@@ -594,6 +594,12 @@ def _build_validate_prompt(
             f"reach this (that's \"solved\", not just \"valid_progress\"): "
             f"{json.dumps(question.final_answer)[:500]}"
         )
+        if isinstance(question.final_answer, dict) and question.final_answer.get("verified") is False:
+            lines.append(
+                "CAUTION: that final answer was worked out by an AI and is UNVERIFIED; it may be wrong. Judge the student's own reasoning "
+                "and arithmetic on their merits. If their final answer differs from it but each of their steps is mathematically sound, "
+                "do NOT call it a mistake (use valid_progress). Only flag a step that you can show is wrong yourself."
+            )
     else:
         lines.append(
             "No canonical final answer was recorded for this question. Do NOT let "
@@ -1504,7 +1510,7 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
     if not (question.final_answer or question.expected_solution_graph):
         from app import answer_keys
         session_row = await db.get(Session, attempt.session_id)
-        await answer_keys.ensure_key(db, question, session_row.teacher_id if session_row else None, settings.openai_api_key or "")
+        await answer_keys.ensure_key(db, question, session_row.teacher_id if session_row else None, settings.openai_api_key or "", session_row.grade if session_row else None)
     question_text = question.text
 
     attempt.status = "processing"

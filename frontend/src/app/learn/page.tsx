@@ -48,7 +48,7 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
   // A concept opens on its lesson (until the first question is solved); null = not known yet. No looking while it's open.
   const [lessonOpen, setLessonOpen] = useState<boolean | null>(null);
   const voice = useSpeech({ childId: childId ?? undefined });
-  const [shown, setShown] = useState<{ answer: string; steps: string[] } | null>(null);
+  const [shown, setShown] = useState<{ answer: string; steps: string[]; verified?: boolean; note?: string } | null>(null);
   const [explaining, setExplaining] = useState(false);
   const { coach, mistake, looking, note, reading, frameUrl, progress, error, authLost, askHint, askHelp, checkNow, goNext } = useLiveCoach(stationId, videoRef, state === "ready" && lessonOpen === false && started, { stand, manual, hold: voice.speaking || voice.pending || explaining || !!shown });
   const wake = useWakeLock(stand && started);
@@ -344,7 +344,7 @@ function ReadPanel({ steps, frameUrl, looking, onClose }: { steps: StepView[]; f
   );
 }
 
-function AnswerCard({ shown, onNext, last, explained, explaining, onExplain }: { shown: { answer: string; steps: string[] }; onNext: () => void; last: boolean; explained: string[]; explaining: boolean; onExplain: () => void }) {
+function AnswerCard({ shown, onNext, last, explained, explaining, onExplain }: { shown: { answer: string; steps: string[]; verified?: boolean; note?: string }; onNext: () => void; last: boolean; explained: string[]; explaining: boolean; onExplain: () => void }) {
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-3xl bg-card ring-1 ring-line">
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
@@ -355,6 +355,9 @@ function AnswerCard({ shown, onNext, last, explained, explaining, onExplain }: {
           </ol>
         )}
         <p className="rounded-2xl bg-good-bg p-4 text-xl text-good"><span className="font-semibold">Answer:</span> {shown.answer}</p>
+        {shown.verified === false && (
+          <p role="note" className="rounded-2xl bg-[#fff4d6] p-4 text-base text-[#7a5300]"><span className="font-semibold">Please check this one.</span> {shown.note ?? "An AI worked this answer out and it may be wrong. Check it with your teacher."}</p>
+        )}
         {explained.map((t, i) => (
           <p key={i} className="rounded-2xl bg-[#eceafd] p-4 text-lg"><span className="font-semibold">{i === 0 ? "In other words:" : "Even simpler:"}</span> {t}</p>
         ))}

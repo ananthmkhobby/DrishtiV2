@@ -1077,8 +1077,8 @@ async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny, settings:
             raise ACIError("ALREADY_SOLVED", "You already solved this one!", 409)
     if not (q.final_answer or {}).get("text"):   # no key yet: the AI works out the best answer, from the textbook where there is one
         from app import answer_keys
-        owner = (await db.get(Session, q.session_id)).teacher_id
-        await answer_keys.ensure_key(db, q, owner, settings.openai_api_key or "")
+        sess_row = await db.get(Session, q.session_id)
+        await answer_keys.ensure_key(db, q, sess_row.teacher_id, settings.openai_api_key or "", sess_row.grade)
     text = (q.final_answer or {}).get("text")
     if not text:
         raise ACIError("NO_ANSWER_KEY", "I couldn't work out the answer to this one. Ask your parent or teacher.", 404)
@@ -1090,4 +1090,9 @@ async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny, settings:
         await db.commit()
     graph = q.expected_solution_graph or []
     steps = [x.get("step") for x in (graph[0].get("steps") if graph else []) if x.get("step")]
-    return {"answer": text, "steps": steps}
+    out = {"answer": text, "steps": steps}
+    from app import answer_keys as _keys
+
+    if _keys.is_unverified(q):
+        out["verified"], out["note"] = False, _keys.UNVERIFIED_NOTE
+    return out

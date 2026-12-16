@@ -328,7 +328,7 @@ export const askHelp = (stationId: string, said?: string) =>
 export const explainAnswer = (stationId: string, previous: string[]) =>
   request<{ text: string; level: number }>("station", `/practice-stations/${stationId}/explain`, json({ previous }));
 export const revealAnswer = (stationId: string) =>
-  request<{ answer: string; steps: string[] }>("station", `/practice-stations/${stationId}/reveal`, { method: "POST" });
+  request<{ answer: string; steps: string[]; verified?: boolean; note?: string }>("station", `/practice-stations/${stationId}/reveal`, { method: "POST" });
 
 // ── Connect: show the question on a bigger screen (a TV or laptop browser) ────
 export interface DisplayStatus { claimed: boolean; connected: boolean; receiver_age_s: number | null }
