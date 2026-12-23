@@ -53,3 +53,18 @@ def test_competitive_key_is_stored_unverified_but_school_key_is_not():
     q = PracticeQuestion(text="x", final_answer=jee)
     assert answer_keys.is_unverified(q)
     assert not answer_keys.is_unverified(PracticeQuestion(text="x", final_answer={"text": "75"}))
+
+
+def test_ai_usage_prices_and_tracks_calls():
+    from app import ai_usage
+
+    assert abs(ai_usage.price("gpt-4o", 1_000_000, 0) - 2.50) < 1e-9
+    assert abs(ai_usage.price("gpt-4.1-mini", 1_000_000, 1_000_000) - 2.00) < 1e-9
+    assert ai_usage.price("some-new-model", 1_000_000, 0) == 2.50            # unknown models are priced high, never low
+    t = ai_usage.start()
+    t.add("a.x", "gpt-4o", 2000, 100)
+    t.add("a.x", "gpt-4o", 1000, 0)
+    t.add("b.y", "gpt-4.1-mini", 5000, 50)
+    s = t.summary()
+    assert s["calls"] == 3 and s["in"] == 8000 and s["by"]["a.x"]["calls"] == 2 and list(s["by"])[0] == "a.x"   # biggest spender first
+    assert ai_usage.current() is t

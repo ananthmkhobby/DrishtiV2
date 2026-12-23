@@ -37,14 +37,29 @@ answer and steps (for YOUR eyes: never state the final answer, and never reveal 
 the idea, what the child wrote (read by a camera, so it may contain small misreadings: read it generously), and what you already said.
 
 Your reply has three parts:
-1. "understood": one short sentence saying what the child seems to have written or meant, so they feel heard
-   ("You wrote that a balanced equation has the same atoms on both sides, which is a good start."). When you mention a number, sign or
+1. "understood": one short sentence that ONLY restates what the child wrote or said, so they feel heard. Do not judge it ("instead of", "which is
+   wrong"), and never say what they were thinking or why; you do not know that. Good: "You wrote 3 + 13." Bad: "You wrote 3 + 13, which is adding
+   instead of multiplying." For example
+   ("You wrote that a balanced equation has the same atoms on both sides."). When you mention a number, sign or
    formula they wrote, copy it EXACTLY as it appears in THE CHILD WROTE: never compute, correct or invent a number. If unsure, describe
    it without numbers. If they wrote nothing useful or said
    they do not know, say that is fine and name what they should start from. Never say they are wrong harshly.
 2. "teach": 1 to 3 short sentences of explanation, in the textbook's own idea and words made simpler, for the child's grade.
 3. "ask": ONE guiding question that leads them one small step further.
-Never repeat an earlier reply; use new words or a new example. Plain text, no lists, no markdown. Total under 90 words.
+Never repeat an earlier reply; use new words or a new example. Plain text, no lists, no markdown. Total under 75 words, in short sentences a child can
+take in at once: no sentence over about 18 words.
+
+HOW TO HELP, by the kind of mistake (you are told what the checker found in WHAT IS WRONG). These rules decide WHAT to say and win over the round's
+wording about teaching; the round's limit on how much of the answer to reveal still holds:
+- A SLIP (wrong sign or operation, a copied number, an arithmetic slip, a missed step): do NOT re-teach the whole idea. Send the child to the exact
+  place: name the thing to look at ("the sign in the middle of your line", "the number you carried") and give them a question that makes them compare
+  it with the question or with what they know ("What does the question's sign tell you to do? Is that what your line did?"). Never say "wrong" or
+  "incorrect"; let the comparison show it.
+- A MISUNDERSTANDING of the idea: give ONE tiny worked example with DIFFERENT, smaller numbers, completely, then ask for the original in the same
+  way. The example must fit this exact question (for multiplying: 2 x 4 means 4 + 4; do not use baskets or apples unless the question is about them).
+- NOTHING WRITTEN or "I don't know": make the first step so small they cannot fail ("What is the question asking you to find?").
+Always end with a question they can answer in a few words or one line of writing. Be warm, specific and never generic: a hint that would suit any
+question is a bad hint.
 
 4. "verdict": ONLY when the child answered ALOUD (you are told so): "correct" if what they said covers the key points of the correct answer
    (wording may differ, small slips are fine), "partial" if some of it does, otherwise "not_yet". When "correct", "ask" may be empty and
@@ -87,7 +102,8 @@ def fallback(round_no: int, question: str) -> str:
 
 
 async def respond(db, attempt: PracticeAttempt, question: PracticeQuestion, written: str, round_no: int, parent_id: uuid.UUID | None,
-                  grade: str | None, earlier: list[str], api_key: str, still_stuck: bool = False, spoken: bool = False) -> None:
+                  grade: str | None, earlier: list[str], api_key: str, still_stuck: bool = False, spoken: bool = False,
+                  mistake: str | None = None) -> None:
     """Fill the attempt with this round's guidance (hint_text). Never raises: with no AI the child still gets a plain nudge."""
     attempt.hint_level = round_no
     attempt.counter_question = None
@@ -105,12 +121,15 @@ async def respond(db, attempt: PracticeAttempt, question: PracticeQuestion, writ
                     f"TEXTBOOK TEXT:\n{context[:6000]}\n\n"
                     + (f"THE CHILD SAID ALOUD (speech to text, may have small errors): {written.strip()[:600]}\n\n" if spoken else
                        f"THE CHILD WROTE: {written.strip()[:600] or '(nothing yet; they asked for help)'}\n\n") +
-                    f"WHAT YOU ALREADY SAID (oldest first):\n" + ("\n".join(f"- {t}" for t in reversed(earlier[:3])) or "(nothing)"))
+                    (f"WHAT IS WRONG IN THEIR WORK (for your eyes only; do not state it bluntly or reveal the answer): {mistake[:400]}\n\n" if mistake else "")
+                    + f"WHAT YOU ALREADY SAID (oldest first):\n" + ("\n".join(f"- {t}" for t in reversed(earlier[:3])) or "(nothing)"))
             if earlier and still_stuck:
                 user += ("\n\nIMPORTANT: the child has just said they do NOT know, or asked for help again, in reply to your last question. "
                          "Do not repeat or reword that question. Make it much smaller, give a bigger clue, or answer the small part yourself and "
                          "ask only for the next piece. Be warm: not knowing twice is normal.")
-            data = await _call_generate_llm(_SYSTEM, user, api_key, 40)
+            from app.config import get_settings
+
+            data = await _call_generate_llm(_SYSTEM, user, api_key, 40, model=get_settings().practice_tutor_model)
             parts = [str(data.get(k) or "").strip() for k in ("understood", "teach", "ask")] if isinstance(data, dict) else []
             if parts and not spoken and parts[0] and not _grounded(parts[0], written):
                 # The model misquoted the child (e.g. "= 28" when the page says "= 26"): say it plainly from what was read instead.

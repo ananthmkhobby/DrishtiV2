@@ -1001,6 +1001,38 @@ async def station_explain(station_id: uuid.UUID, body: ExplainIn, db: DB, p: Sta
     return {"text": text, "level": len(previous) + 1}
 
 
+class AnswerKeysIn(BaseModel):
+    answers: dict[str, str] = Field(min_length=1, max_length=200)   # {"1": "75", "2": "B"}: question number to its official answer
+
+
+@router.put("/family/homework/{session_id}/answer-keys")
+async def set_answer_keys(session_id: uuid.UUID, body: AnswerKeysIn, db: DB, tid: CurrentGuardian):
+    """
+    A parent or teacher enters the OFFICIAL answers (an NTA key, a book's answer page) for a homework, by question number. Those keys are
+    marked verified, so grading uses them as fact and the "please check this" warning goes away. Anything not listed is left as it was.
+    """
+    from app import exam_answer
+
+    sess = await db.get(Session, session_id)
+    if sess is None or sess.teacher_id != tid:
+        raise ACIError("NOT_FOUND", "That homework wasn't found", 404)
+    qs = (await db.execute(select(PracticeQuestion).where(PracticeQuestion.session_id == session_id)
+                           .order_by(PracticeQuestion.position, PracticeQuestion.created_at))).scalars().all()
+    done, skipped = [], []
+    for num, ans in body.answers.items():
+        text = ans.strip()[:300]
+        if not num.isdigit() or not 1 <= int(num) <= len(qs) or not text:
+            skipped.append(num)
+            continue
+        q = qs[int(num) - 1]
+        q.final_answer = {"text": text, "verified": True, "source": "official"}
+        if exam_answer.option_index(text) is None and exam_answer.parse_value(text) is not None and (q.answer_domain or "other") == "other":
+            q.answer_domain = "numeric"
+        done.append(int(num))
+    await db.commit()
+    return {"updated": sorted(done), "skipped": skipped, "questions": len(qs)}
+
+
 class HelpIn(BaseModel):
     said: str | None = Field(default=None, max_length=600)   # the child's spoken reply, when they answered aloud
 

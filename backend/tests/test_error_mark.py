@@ -138,3 +138,26 @@ async def test_the_graded_photo_is_served_only_to_its_own_family(client, db):
     db.add(gone)
     await db.commit()
     assert (await client.get(f"{V1}/practice-attempts/{gone.id}/photo", headers=S)).status_code == 404
+
+
+def test_red_marker_on_grainy_wood_is_found_by_colour_and_black_pen_is_not():
+    import cv2
+    import numpy as np
+
+    from app.ocr import error_mark as em
+
+    rng = np.random.default_rng(1)
+    wood = np.full((400, 900, 3), (190, 205, 215), np.uint8)
+    wood[::6] = (170, 188, 200)                                   # grain: dark-ish, but not coloured
+    wood = np.clip(wood.astype(int) + rng.integers(-8, 8, wood.shape), 0, 255).astype(np.uint8)
+    red = wood.copy()
+    for x in (150, 400, 560, 700):
+        cv2.putText(red, "3" if x != 400 else "+", (x, 250), cv2.FONT_HERSHEY_SIMPLEX, 4, (30, 40, 220), 14)
+    assert em.pen_colour_mask(wood) is None
+    assert em.pen_colour_mask(red) is not None
+    assert len(em.find_blobs(red)) == 4
+
+    paper = np.full((300, 900, 3), 245, np.uint8)
+    cv2.putText(paper, "3+13", (100, 200), cv2.FONT_HERSHEY_SIMPLEX, 4, (20, 20, 20), 10)
+    assert em.pen_colour_mask(paper) is None                      # ordinary dark pen keeps the darkness mask
+    assert len(em.find_blobs(paper)) >= 3

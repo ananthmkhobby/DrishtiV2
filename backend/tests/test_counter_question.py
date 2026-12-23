@@ -215,7 +215,7 @@ async def test_saying_i_dont_know_again_to_the_follow_up_is_a_new_round_that_kno
     await db.commit()
     seen = []
 
-    async def fake(db_, attempt, question, written, round_no, parent_id, grade, earlier, api_key, still_stuck=False):
+    async def fake(db_, attempt, question, written, round_no, parent_id, grade, earlier, api_key, still_stuck=False, mistake=None):
         seen.append((round_no, written, earlier, still_stuck))
         attempt.hint_level, attempt.hint_text = round_no, f"guidance for round {round_no}"
 

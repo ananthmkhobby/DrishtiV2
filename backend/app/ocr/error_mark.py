@@ -138,10 +138,29 @@ def _stack_merge(boxes: list[tuple[int, int, int, int]], med_h: float) -> list[t
     return boxes
 
 
+def pen_colour_mask(crop_bgr: np.ndarray) -> np.ndarray | None:
+    """
+    Strokes of a coloured pen or marker (red, blue, green) on a pale or grainy surface, found by COLOUR rather than darkness: red marker on light
+    wood is barely darker than the grain but far more saturated than anything else. Returns None when no clear coloured ink is there, so
+    ordinary pencil or black pen on paper keeps using the darkness mask.
+    """
+    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    sat, val = hsv[:, :, 1].astype(np.int16), hsv[:, :, 2]
+    base = int(np.median(sat))
+    mask = ((sat >= max(95, base + 70)) & (val > 50)).astype(np.uint8) * 255
+    share = float(np.count_nonzero(mask)) / mask.size
+    if not 0.0015 <= share <= 0.20:
+        return None
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return mask
+
+
 def find_blobs(crop_bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
     """Every word or number on the crop as a pixel box (x1, y1, x2, y2), in reading order (rows top to bottom, left to right)."""
     h, w = crop_bgr.shape[:2]
-    mask = _ink(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY))
+    mask = pen_colour_mask(crop_bgr)
+    if mask is None:
+        mask = _ink(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY))
     n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     comps = [stats[i] for i in range(1, n) if stats[i][4] >= max(12, 0.00002 * h * w)]
     if not comps:

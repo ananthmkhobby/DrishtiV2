@@ -88,3 +88,38 @@ def test_empty_blind_read_does_not_reject_the_first_reading(monkeypatch):
     out = asyncio.run(pe.verify_steps(np.zeros((10, 10, 3), np.uint8), ext, "key"))
     assert out["overall_confidence"] == 0.95 and not out.get("steps_disagreed")
     assert len(calls) == 2  # retried once
+
+
+def test_a_page_on_its_side_is_read_once_turned(monkeypatch):
+    import asyncio
+
+    import numpy as np
+
+    from app.ocr import practice_engine
+    from app.services import practice_service as ps
+
+    img = np.zeros((40, 100, 3), np.uint8)
+    img[:, :50] = 255                       # left half white: tells the turns apart
+
+    async def fake_extract(im, *a, **k):
+        # Only the quarter turn that stands the sideways page up (wide image -> tall) reads.
+        upright = im.shape[0] > im.shape[1] and im[0, 0].sum() == 0
+        return {"steps": [{"text": "3 + 13", "bbox": [0, 0, 10, 10]}], "overall_confidence": 0.9} if upright else {"steps": [], "overall_confidence": 0.1, "empty_reason": "illegible"}
+
+    async def fake_verify(im, ext, *a, **k):
+        return ext
+
+    monkeypatch.setattr(practice_engine, "extract_steps", fake_extract)
+    monkeypatch.setattr(practice_engine, "verify_steps", fake_verify)
+    monkeypatch.setattr(practice_engine, "refine_bbox", lambda im, b: b)
+
+    class S:
+        openai_api_key = "k"; practice_vision_model = "m"; practice_verify_model = "m"; practice_vision_zoom = False
+
+    bad = {"steps": [], "overall_confidence": 0.1, "empty_reason": "illegible"}
+    ext, out = asyncio.run(ps._retry_turned(img, bad, "q", "Maths", S()))
+    assert ext["steps"][0]["text"] == "3 + 13" and out.shape[0] > out.shape[1]
+    good = {"steps": [{"text": "x"}], "overall_confidence": 0.9}
+    assert asyncio.run(ps._retry_turned(img, good, "q", "Maths", S()))[1] is img
+    down = {"steps": [], "overall_confidence": 0.0, "empty_reason": "error"}
+    assert asyncio.run(ps._retry_turned(img, down, "q", "Maths", S()))[1] is img

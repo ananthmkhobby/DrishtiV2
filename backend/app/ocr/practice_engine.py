@@ -1028,7 +1028,7 @@ def rotate_expand(image_bgr: np.ndarray, angle: float) -> np.ndarray:
     return cv2.warpAffine(image_bgr, m, (nw, nh), flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
 
 
-async def straighten(image_bgr: np.ndarray, texts: list[str], api_key: str, model: str = "gpt-4o") -> np.ndarray:
+async def straighten(image_bgr: np.ndarray, texts: list[str], api_key: str, model: str = "gpt-4o", known_upright: bool = False) -> np.ndarray:
     """
     The photo with its writing level and upright, for drawing a circle on. Two separate problems, solved separately: a labelled-cell look finds
     where the writing is, the strokes there give the tilt (modulo 90 degrees), and then a vote among the four quarter-turns picks the upright one.
@@ -1045,7 +1045,7 @@ async def straighten(image_bgr: np.ndarray, texts: list[str], api_key: str, mode
                 if abs(tilt) >= 3:
                     logger.info("straighten: writing tilted %.0f degrees", tilt)
                     out = rotate_expand(image_bgr, -tilt)
-        turn = await upright_degrees(out, api_key, model)
+        turn = 0 if known_upright else await upright_degrees(out, api_key, model)   # a page just read cleanly is already the right way up: skip four vision calls
         if turn:
             out = cv2.rotate(out, {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}[turn])
     except Exception as exc:

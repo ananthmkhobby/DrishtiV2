@@ -107,7 +107,7 @@ async def grade(case: dict, photo: Path, st) -> dict:
     q = _question(case["subject"], case["index"])
     ext = await pe.extract_steps(img, q.text, st.openai_api_key, subject=q.subject, model=st.practice_vision_model, zoom=st.practice_vision_zoom)
     if ext.get("steps"):
-        ext = await pe.verify_steps(img, ext, st.openai_api_key, model=st.practice_vision_model)
+        ext = await pe.verify_steps(img, ext, st.openai_api_key, model=st.practice_verify_model)
     read = [s.get("text", "") for s in ext.get("steps", [])]
     gate_d = ps.run_gate_d(read, None) if read else None
     if ext.get("overall_confidence", 0) <= 0.3 or not read:
@@ -115,7 +115,7 @@ async def grade(case: dict, photo: Path, st) -> dict:
     else:
         v = await ps.validate_step(
             q, ext["steps"], gate_d, ollama_base_url=st.ollama_base_url, ollama_model=st.ollama_brain_model,
-            openai_api_key=st.openai_api_key, local_enabled=False, cloud_model=st.practice_validate_model,
+            openai_api_key=st.openai_api_key, local_enabled=False, cloud_model=st.practice_validate_model, confirm_model=st.practice_validate_confirm_model,
         )
     status, idx = v["validation_status"], v.get("error_step_index")
     flagged = status in ps._MISTAKE_STATUSES
@@ -137,6 +137,10 @@ async def main() -> None:
             render(c, out / f"{c['id']}.jpg", seed=n + 1)
         print(f"drew {len(cases)} pages in {out}")
         return
+    from app import ai_usage
+
+    ai_usage.install()
+    tracker = ai_usage.start()
     st = get_settings()
     work = [(c, out / f"{c['id']}.jpg") for c in cases]
     if len(sys.argv) > 3:
@@ -163,6 +167,10 @@ async def main() -> None:
     print(f"correct work left alone : {pct([r['verdict_ok'] for r in right], right)}")
     print(f"mistake caught          : {pct([r['verdict_ok'] for r in wrong], wrong)}")
     print(f"right step pointed at   : {pct([bool(r['step_ok']) for r in wrong], wrong)}")
+    print(f"AI cost                : ${tracker.usd:.3f} for {len(rows)} pages = ${tracker.usd / max(1, len(rows)):.4f} a page, {len(tracker.calls)} calls "
+          f"(vision {st.practice_vision_model}, verify {st.practice_verify_model}, validate {st.practice_validate_model} confirmed by {st.practice_validate_confirm_model}, zoom {st.practice_vision_zoom})")
+    for k, v in tracker.summary()["by"].items():
+        print(f"    {k:55} x{v['calls']:<3} {v['model']:13} ${v['usd']:.4f}  {v['usd'] / max(1, len(rows)) * 1000:.2f} milli-dollars a page")
     json.dump(rows, open(out / "results.json", "w"), indent=1)
 
 

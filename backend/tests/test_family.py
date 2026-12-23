@@ -472,7 +472,7 @@ async def test_answer_with_no_key_is_worked_out_by_the_ai_and_explained_simpler_
     app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None, skip_auth=False, openai_api_key="sk-test")
     calls = []
 
-    async def fake(system, user, key, timeout):
+    async def fake(system, user, key, timeout, **_):
         calls.append(user)
         if "ANSWER KEY" in system:
             return {"keys": [{"index": 1, "answer_domain": "conceptual", "solution_steps": ["Paint blocks air", "Paint blocks water"],
@@ -516,7 +516,7 @@ async def test_help_leads_in_four_rounds_then_hands_over_the_answer_and_marks_it
     app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None, skip_auth=False, openai_api_key="sk-test")
     prompts = []
 
-    async def fake(system, user, key, timeout):
+    async def fake(system, user, key, timeout, **_):
         prompts.append(user)
         if "ANSWER KEY" in system:
             return {"keys": [{"index": 1, "answer_domain": "conceptual", "solution_steps": ["Paint blocks air", "Paint blocks water"],
@@ -571,7 +571,7 @@ async def test_a_spoken_reply_is_judged_and_a_correct_one_finishes_the_question(
     app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None, skip_auth=False, openai_api_key="sk-test")
     seen = []
 
-    async def fake(system, user, key, timeout):
+    async def fake(system, user, key, timeout, **_):
         if "ANSWER KEY" in system:
             return {"keys": [{"index": 1, "answer_domain": "conceptual", "solution_steps": ["Paint blocks air and water"],
                               "final_answer": "Paint stops air and water reaching the iron", "common_mistakes": []}]}
@@ -620,3 +620,23 @@ async def test_independence_summary_firms_up_with_enough_questions(client: Async
     s = _summary("Meera", t, last, 3)
     assert "got 6 of 8 questions on their own (last week 3 of 4)" in s and "A hint was needed on 2" in s and "early days" not in s
     assert "rests on 8 questions" in s
+
+
+@pytest.mark.asyncio
+async def test_official_answer_keys_are_verified_and_private(client: AsyncClient, db: AsyncSession):
+    from app.models.practice_question import PracticeQuestion
+
+    mum, P, kid, hw = await _setup(client, db)
+    url = f"{V1}/family/homework/{hw['homework_id']}/answer-keys"
+    r = await client.put(url, headers=P, json={"answers": {"1": "B", "2": "2.6 x 10^3", "9": "x", "0": "y", "3": " "}})
+    assert r.status_code == 200 and r.json()["updated"] == [1, 2] and sorted(r.json()["skipped"]) == ["0", "3", "9"]
+    qs = (await db.execute(select(PracticeQuestion).where(PracticeQuestion.session_id == uuid.UUID(hw["homework_id"]))
+                           .order_by(PracticeQuestion.position))).scalars().all()
+    await db.refresh(qs[0]); await db.refresh(qs[1])
+    assert qs[0].final_answer == {"text": "B", "verified": True, "source": "official"}
+    assert qs[1].final_answer["verified"] is True and qs[1].answer_domain == "numeric"
+    # another family cannot touch it
+    other = await _parent(db)
+    assert (await client.put(url, headers=H(create_guardian_token(other.id)), json={"answers": {"1": "Z"}})).status_code == 404
+    # a tablet cannot either
+    assert (await client.put(url, headers=H(create_device_token(mum.id)), json={"answers": {"1": "Z"}})).status_code in (401, 403)

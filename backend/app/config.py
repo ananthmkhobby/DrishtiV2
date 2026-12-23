@@ -91,7 +91,18 @@ class Settings(BaseSettings):
 
     # Models for reading the page (vision) and judging the steps. Swap in a newer model here after running evals/.
     practice_vision_model: str = "gpt-4o"
-    practice_validate_model: str = "gpt-4o"
+    practice_validate_model: str = "gpt-4.1-mini"
+    # The reads that decide what the child wrote stay on a strong model. gpt-4.1-mini was tried for the blind second reading and for the reads that place
+    # the circle: on clean synthetic pages it matched, but on a real photo (red marker on wood) it disagreed with the first reading more often (two extra
+    # reads) and failed to place the circle, so it is NOT the default there. Change these only after running evals on real photos.
+    practice_verify_model: str = "gpt-4o"
+    practice_aux_vision_model: str = "gpt-4o"
+    # Judging is cheap and mostly text: a small model judges first, and a verdict of "this is a mistake" is re-judged by the stronger model below
+    # before a child is told so, so a false accusation needs both to agree. (On the 24 JEE pages: 12/12 correct work left alone, 12/12 mistakes caught.)
+    practice_validate_confirm_model: str = "gpt-4o"
+    # Model for the tutor's hints (text only, no photo): a hint is a few short sentences, and this model writes them as well at about a sixth of the cost.
+    # Answer keys and grading stay on the stronger models above: a wrong key or verdict is far worse than a plain hint.
+    practice_tutor_model: str = "gpt-4.1-mini"
     # Also send two magnified halves of the page with the full photo. The API shrinks every image to 768 px on its
     # short side, so small handwriting on a whole page loses detail; the halves keep it. Costs about 3x the image
     # tokens of a read. Turn off to save money once evals show it is not needed.
