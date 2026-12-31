@@ -11,9 +11,25 @@ down_revision = "0037"
 branch_labels = None
 depends_on = None
 
-TABLES = ("child_skills", "content_cache", "daily_plans", "friend_chats", "market_orders", "delivery_jobs", "showdowns", "buddies",
-          "buddy_invites", "duels", "races", "child_learner_profile", "child_topic_state", "learning_events", "practice_tutor_messages",
-          "question_ai_cache")
+# Keep parent tables before children: upgrade creates in this order and downgrade drops in reverse.
+TABLES = (
+    "child_skills",
+    "content_cache",
+    "daily_plans",
+    "friend_chats",
+    "buddies",
+    "buddy_invites",
+    "showdowns",
+    "delivery_jobs",
+    "duels",
+    "races",
+    "market_orders",
+    "child_learner_profile",
+    "child_topic_state",
+    "learning_events",
+    "practice_tutor_messages",
+    "question_ai_cache",
+)
 
 
 def upgrade() -> None:

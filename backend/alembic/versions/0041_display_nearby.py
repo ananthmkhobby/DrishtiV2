@@ -13,9 +13,22 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("display_receivers", sa.Column("net_hash", sa.String(64), nullable=False, server_default=""))
-    op.add_column("display_receivers", sa.Column("label", sa.String(40), nullable=False, server_default=""))
-    op.create_index("ix_display_receivers_net", "display_receivers", ["net_hash"])
+    # 0039 creates display_receivers from the current model, so fresh upgrades already have these.
+    insp = sa.inspect(op.get_bind())
+    cols = {c["name"] for c in insp.get_columns("display_receivers")}
+    indexes = {ix["name"] for ix in insp.get_indexes("display_receivers")}
+    if "net_hash" not in cols:
+        op.add_column(
+            "display_receivers",
+            sa.Column("net_hash", sa.String(64), nullable=False, server_default=""),
+        )
+    if "label" not in cols:
+        op.add_column(
+            "display_receivers",
+            sa.Column("label", sa.String(40), nullable=False, server_default=""),
+        )
+    if "ix_display_receivers_net" not in indexes:
+        op.create_index("ix_display_receivers_net", "display_receivers", ["net_hash"])
 
 
 def downgrade() -> None:
