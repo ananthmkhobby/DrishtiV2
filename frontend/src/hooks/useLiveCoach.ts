@@ -1,9 +1,11 @@
 "use client";
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useCamera } from "@/hooks/useCamera";
 import {
   ApiError, getAttempt, getProgress, nextQuestion, skipExplanation, uploadAttempt, type Attempt, type Progress,
 } from "@/lib/api";
-import { frameDiff, IDLE, isGuidance, noteFor, stepViews, toCoach, type Coach, type StepView } from "@/lib/coach";
+import { frameDiff, thumbnail } from "@/lib/notebook";
+import { IDLE, isGuidance, noteFor, stepViews, toCoach, type Coach, type StepView } from "@/lib/coach";
 
 const LOOK_EVERY_MS = 2500; // how often we glance at the camera
 const CHANGED = 0.003; // fraction of pixels that moved a lot = "new writing"
@@ -12,21 +14,7 @@ const MAX_WAIT_MS = 6000; // never wait longer than this for a perfectly still p
 const REFRESH_MS = 20000; // re-check an unchanged page this often while still unsolved
 const POLL_MS = 900;
 const POLL_TIMEOUT_MS = 60000;
-const THUMB_W = 96;
-const THUMB_H = 54;
 const MAX_W = 1280;
-
-function thumbnail(video: HTMLVideoElement, canvas: HTMLCanvasElement): Uint8Array | null {
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx || !video.videoWidth) return null;
-  canvas.width = THUMB_W;
-  canvas.height = THUMB_H;
-  ctx.drawImage(video, 0, 0, THUMB_W, THUMB_H);
-  const { data } = ctx.getImageData(0, 0, THUMB_W, THUMB_H);
-  const gray = new Uint8Array(THUMB_W * THUMB_H);
-  for (let i = 0; i < gray.length; i++) gray[i] = (data[i * 4] * 77 + data[i * 4 + 1] * 150 + data[i * 4 + 2] * 29) >> 8;
-  return gray;
-}
 
 function jpeg(video: HTMLVideoElement, canvas: HTMLCanvasElement): Promise<Blob | null> {
   const scale = Math.min(1, MAX_W / video.videoWidth);
@@ -42,7 +30,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * The live loop: glance at the camera, upload only when the page changed,
  * poll the grader, and turn the result into prompter state.
  */
-export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoElement | null>, cameraReady: boolean) {
+export function useLiveCoach(stationId: string, practising: boolean) {
   // The guidance only changes when a new real answer arrives; looking, notes and the live reading sit beside it.
   const [coach, setCoach] = useState<Coach>(IDLE);
   const [looking, setLooking] = useState(false);
@@ -50,6 +38,11 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
   const [reading, setReading] = useState<StepView[]>([]);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
+  // Wait for the server's mode before requesting a camera or scheduling any uploads.
+  const automatic = practising && progress?.local_homework_scan === false && !progress.done;
+  const camera = useCamera(automatic);
+  const { videoRef } = camera;
+  const cameraReady = automatic && camera.state === "ready";
   const [error, setError] = useState<string | null>(null);
   const [authLost, setAuthLost] = useState(false);
 
@@ -88,7 +81,10 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
     else setError(e instanceof ApiError ? e.message : "Can't reach the server. I'll keep trying.");
   }, []);
 
+  // A poll started before a submission or question change cannot overwrite its result.
+  const progressRevision = useRef(0);
   const applyProgress = useCallback((p: Progress) => {
+    progressRevision.current++;
     setProgress(p);
     if (p.question_id !== questionIdRef.current) {
       questionIdRef.current = p.question_id;
@@ -103,8 +99,9 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
     let live = true;
     const tick = async () => {
       try {
+        const revision = progressRevision.current;
         const p = await getProgress(stationId);
-        if (!live) return;
+        if (!live || revision !== progressRevision.current) return;
         setError(null);
         applyProgress(p);
       } catch (e) {
@@ -205,5 +202,5 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
     force.current = true;
   }, []);
 
-  return { coach, looking, note, reading, frameUrl, progress, error, authLost, askHint, checkNow, goNext };
+  return { camera, coach, looking, note, reading, frameUrl, progress, applyProgress, error, authLost, askHint, checkNow, goNext };
 }

@@ -4,6 +4,9 @@ import os
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test.db"
 os.environ["SKIP_AUTH"] = "true"
+os.environ["LOCAL_HOMEWORK_SCAN"] = "false"
+os.environ["LOCAL_HOMEWORK_GRADING"] = "false"
+os.environ["DEMO_MODE"] = "false"
 os.environ["ENVIRONMENT"] = "test"
 os.environ["USE_S3"] = "false"
 os.environ["UPLOAD_DIR"] = "/tmp/aci-test-uploads"

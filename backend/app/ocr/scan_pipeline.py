@@ -486,6 +486,36 @@ def _offline_stage(img: np.ndarray, engine: OfflineEngine, subject_key: str | No
     return page_read, lines, boxes, turned, q
 
 
+def scan_homework(data: bytes, subject: str | None) -> ScanResult:
+    """Read even a single digit. Never invoke AI or apply the full-page text minimum."""
+    from io import BytesIO
+
+    from PIL import Image, UnidentifiedImageError
+
+    from app.ocr.practice_engine import _normalize_subject_key
+
+    # Limit decoded size before OpenCV allocates the full frame.
+    try:
+        with Image.open(BytesIO(data), formats=("JPEG", "PNG")) as image:
+            if image.width * image.height > 12_000_000:
+                raise ScanError("PAGE_TOO_LARGE", "Try a smaller picture of your work.")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ScanError("PAGE_UNREADABLE", "I couldn't open that picture. Try again.") from exc
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ScanError("PAGE_UNREADABLE", "I couldn't open that picture. Try again.")
+    engine = get_engine()
+    if engine is None:
+        raise ScanError("NO_LOCAL_READER", "The offline reader is unavailable on this device.")
+    _, lines, _, turned, q = _offline_stage(img, engine, _normalize_subject_key(subject))
+    lines = [line for line in lines if line.text.strip()]
+    if not lines:
+        raise ScanError("PAGE_UNCLEAR", "I couldn't see any writing. Move closer and try again.")
+    return ScanResult(
+        lines, engine.name, rotation=turned, blur=q.blur_score, brightness=q.brightness
+    )
+
+
 async def scan_page(
     data: bytes, *, api_key: str = "", model: str = "gpt-4o", subject: str | None = None,
     engine: OfflineEngine | None = None, client=None,

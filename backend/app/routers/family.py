@@ -36,7 +36,7 @@ from app.config import Settings, get_settings
 from app.data.coach_cards import card_for
 from app.homework_text import guess_meta, pdf_text, split_questions
 from app.school_note import parse_note, task_title
-from app.services import practice_service
+from app.services import local_grading, practice_service
 from app.services.misconception_library import parse_grade
 from app.uploads import read_limited
 from app.security import (
@@ -751,7 +751,13 @@ async def _progress_view(db, st: PracticeStation) -> dict:
         cur and after and tries >= after and cur.id not in solved
         and (cur.final_answer or {}).get("text")
     )
+    settings = get_settings()
+    local_grades = settings.local_homework_scan and settings.local_homework_grading
     return {
+        "local_homework_scan": settings.local_homework_scan,
+        "local_homework_grading": local_grades,
+        "can_grade_locally": bool(local_grades and cur and local_grading.can_grade(cur)),
+        "question_done": bool(cur and cur.id in solved),
         "reveal_after": after, "tries": tries, "can_reveal": can_reveal,
         "homework_title": hw.title if hw else None,
         "kind": hw.kind if hw else "homework",

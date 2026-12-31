@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     # DEMO: scripted grading with no AI key (see app/demo.py). Honoured only in
     # development/test. Remove with app/demo.py once OPENAI_API_KEY is available.
     demo_mode: bool = False
+    # Read homework frames in memory using the offline handwriting reader.
+    local_homework_scan: bool = False
+    # Requires local scanning. Allow automatic and manual numeric grading.
+    local_homework_grading: bool = False
 
     # Local Ollama for hints and checks, with OpenAI as the fallback.
     ollama_base_url: str = "http://localhost:11434"

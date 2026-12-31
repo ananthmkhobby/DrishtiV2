@@ -38,7 +38,7 @@ async function request<T>(kind: TokenKind | null, path: string, init: RequestIni
   const token = kind ? getToken(kind) : null;
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
+  if (init.body && !(init.body instanceof FormData) && !(init.body instanceof Blob)) headers.set("Content-Type", "application/json");
 
   const res = await fetch(`${BASE}${path}`, { ...init, headers });
   if (!res.ok) {
@@ -108,6 +108,10 @@ export interface Attempt {
 }
 
 export interface Progress {
+  local_homework_scan: boolean;
+  local_homework_grading: boolean;
+  can_grade_locally: boolean;
+  question_done: boolean;
   homework_title: string | null;
   kind: TaskKind;
   lesson: string | null;
@@ -167,6 +171,16 @@ export const startHomework = (childId: string, homeworkId: string, pin?: string)
 // ── Kid (station token) ──────────────────────────────────────────────────────
 
 export const getProgress = (stationId: string) => request<Progress>("station", `/practice-stations/${stationId}/progress`);
+export const scanHomework = (stationId: string, photo: Blob, signal: AbortSignal) =>
+  request<PageScan>("station", `/practice-stations/${stationId}/scan`, { method: "POST", body: photo, signal });
+export interface LocalGrade { correct: boolean; message: string; progress: Progress }
+export const gradeHomework = (
+  stationId: string, questionId: string, answer: string, submissionId: string,
+  options?: { automatic?: boolean; signal?: AbortSignal },
+) => request<LocalGrade>("station", `/practice-stations/${stationId}/grade`, {
+  ...json({ question_id: questionId, answer, submission_id: submissionId, automatic: options?.automatic }),
+  signal: options?.signal,
+});
 export const nextQuestion = (stationId: string) =>
   request<Progress>("station", `/practice-stations/${stationId}/next`, { method: "POST" });
 

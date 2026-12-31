@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getStationId, getToken, revealAnswer, setStation } from "@/lib/api";
-import { useCamera } from "@/hooks/useCamera";
+import { LocalNotebook } from "./LocalNotebook";
 import { useLiveCoach } from "@/hooks/useLiveCoach";
 import { Prompter } from "@/components/Prompter";
 import type { StepView } from "@/lib/coach";
@@ -24,10 +24,10 @@ export default function LearnPage() {
 }
 
 function Learn({ stationId, onExit }: { stationId: string; onExit: () => void }) {
-  const { videoRef, state, retry, startSample } = useCamera();
   // A concept opens on its lesson (until the first question is solved); null = not known yet. No looking while it's open.
   const [lessonOpen, setLessonOpen] = useState<boolean | null>(null);
-  const { coach, looking, note, reading, frameUrl, progress, error, authLost, askHint, checkNow, goNext } = useLiveCoach(stationId, videoRef, state === "ready" && lessonOpen === false);
+  const { camera, coach, looking, note, reading, frameUrl, progress, applyProgress, error, authLost, askHint, checkNow, goNext } = useLiveCoach(stationId, lessonOpen === false);
+  const { videoRef, state, retry, startSample } = camera;
   const lesson = progress?.kind === "concept" ? progress.lesson : null;
 
   useEffect(() => {
@@ -50,23 +50,46 @@ function Learn({ stationId, onExit }: { stationId: string; onExit: () => void })
 
   if (progress?.done && !shown) return <AllDone title={progress.homework_title} total={progress.total} onExit={onExit} />;
 
+  if (lesson && lessonOpen) return <Lesson title={progress?.homework_title ?? null} text={lesson} onReady={() => setLessonOpen(false)} onExit={onExit} />;
+
+  const question = (
+    <div className="rounded-3xl bg-card p-5 ring-1 ring-line">
+      <div className="flex items-center justify-between text-sm font-semibold tracking-wide text-muted uppercase">
+        <span className="truncate">{progress?.homework_title ?? "Homework"}</span>
+        {progress && progress.total > 0 && <span className="shrink-0 pl-3">Question {Math.max(progress.position, 1)} of {progress.total}</span>}
+      </div>
+      {progress && progress.total > 0 && (
+        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-paper" aria-hidden>
+          <div className="h-full rounded-full bg-good transition-all" style={{ width: `${(progress.solved / progress.total) * 100}%` }} />
+        </div>
+      )}
+      <p className="mt-3 text-2xl leading-snug font-semibold">{progress?.question_text ?? "Getting your question…"}</p>
+    </div>
+  );
+  if (progress?.local_homework_scan) {
+    if (shown) return (
+      <main className="mx-auto flex h-full max-w-xl flex-col gap-4 p-4">
+        {question}
+        <AnswerCard shown={shown} onNext={next} last={progress.solved >= progress.total - 1} />
+        <button onClick={onExit} className="underline">Stop for now</button>
+      </main>
+    );
+    return (
+      <LocalNotebook stationId={stationId} onExit={onExit}
+        progress={progress} onProgress={applyProgress}
+        onReveal={progress.local_homework_grading && progress.can_reveal ? reveal : undefined}
+        onNext={progress.question_done || progress.total - progress.solved > 1 ? goNext : undefined}
+        onLesson={lesson ? () => setLessonOpen(true) : undefined} error={revealError || error}>
+        {question}
+      </LocalNotebook>
+    );
+  }
+
   const last = !!progress && progress.solved >= progress.total - 1;
   return (
     <main className="flex h-full flex-col gap-4 p-4 landscape:flex-row">
-      {lesson && lessonOpen && <Lesson title={progress?.homework_title ?? null} text={lesson} onReady={() => setLessonOpen(false)} onExit={onExit} />}
       <div className="flex min-h-0 flex-[3] flex-col gap-3">
-        <div className="rounded-3xl bg-card p-5 ring-1 ring-line">
-          <div className="flex items-center justify-between text-sm font-semibold tracking-wide text-muted uppercase">
-            <span className="truncate">{progress?.homework_title ?? "Homework"}</span>
-            {progress && progress.total > 0 && <span className="shrink-0 pl-3">Question {Math.max(progress.position, 1)} of {progress.total}</span>}
-          </div>
-          {progress && progress.total > 0 && (
-            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-paper" aria-hidden>
-              <div className="h-full rounded-full bg-good transition-all" style={{ width: `${(progress.solved / progress.total) * 100}%` }} />
-            </div>
-          )}
-          <p className="mt-3 text-2xl leading-snug font-semibold">{progress?.question_text ?? "Getting your question…"}</p>
-        </div>
+        {question}
         <div className="relative min-h-0 flex-1 overflow-hidden rounded-3xl bg-ink">
           <video ref={videoRef} playsInline muted className="h-full w-full object-contain" />
           {looking && <span className="absolute top-3 left-3 flex items-center gap-2 rounded-full bg-ink/70 px-3 py-1 text-sm text-white"><span className="h-2 w-2 animate-pulse rounded-full bg-white" aria-hidden />Reading…</span>}
@@ -194,14 +217,14 @@ function AllDone({ title, total, onExit }: { title: string | null; total: number
 
 function CameraProblem({ state, onRetry, onSample }: { state: string; onRetry: () => void; onSample: () => void }) {
   const msg =
-    state === "starting" ? "Starting the camera…"
+    state === "idle" || state === "starting" ? "Starting the camera…"
     : state === "denied" ? "Drishti needs the camera. Allow it in your browser settings, then try again."
     : "No camera found. Open Drishti over https or on localhost.";
   return (
     <div className="absolute inset-0 grid place-items-center bg-ink/90 p-8 text-center text-white">
       <div className="space-y-4">
         <p className="text-xl">{msg}</p>
-        {state !== "starting" && (
+        {state !== "idle" && state !== "starting" && (
           <div className="flex flex-col items-center gap-3">
             <button onClick={onRetry} className="h-14 rounded-2xl bg-white px-8 text-lg font-semibold text-ink">Try again</button>
             <button onClick={onSample} className="text-white/80 underline">Try it with a sample notebook</button>

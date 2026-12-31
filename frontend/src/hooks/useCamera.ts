@@ -2,54 +2,60 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { sampleNotebookStream } from "@/lib/sampleNotebook";
 
-export type CameraState = "starting" | "ready" | "denied" | "unavailable";
+export type CameraState = "idle" | "starting" | "ready" | "denied" | "unavailable";
 
-/** Rear camera live preview. getUserMedia needs a secure context (https or localhost). */
-export function useCamera() {
+function release(stream: MediaStream | null) {
+  stream?.getTracks().forEach((track) => track.stop());
+}
+
+/** A late permission response must never restart a camera that the child stopped. */
+export function useCamera(autoStart: boolean) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const [state, setState] = useState<CameraState>("starting");
+  const generation = useRef(0);
+  const [state, setState] = useState<CameraState>("idle");
 
-  const start = useCallback(async () => {
+  const stop = useCallback(() => {
+    generation.current++;
+    release(streamRef.current);
+    streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setState("idle");
+  }, []);
+
+  const start = useCallback(async (sample: boolean) => {
+    stop();
+    const ticket = generation.current;
     setState("starting");
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setState("unavailable");
-      return;
-    }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const stream = sample ? sampleNotebookStream() : await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
         audio: false,
       });
-      streamRef.current = stream;
-      const v = videoRef.current;
-      if (v) {
-        v.srcObject = stream;
-        await v.play().catch(() => undefined);
+      const video = videoRef.current;
+      if (ticket !== generation.current || !video) {
+        release(stream);
+        return;
       }
-      setState("ready");
+      streamRef.current = stream;
+      video.srcObject = stream;
+      await video.play();
+      if (ticket === generation.current) setState("ready");
     } catch (e) {
+      if (ticket !== generation.current) return;
+      stop();
       setState(e instanceof DOMException && e.name === "NotAllowedError" ? "denied" : "unavailable");
     }
-  }, []);
+  }, [stop]);
 
-  /** Demo: no webcam needed. Shows a canvas notebook that fills in as if a child were writing. */
-  const startSample = useCallback(async () => {
-    const stream = sampleNotebookStream();
-    streamRef.current = stream;
-    const v = videoRef.current;
-    if (v) {
-      v.srcObject = stream;
-      await v.play().catch(() => undefined);
-    }
-    setState("ready");
-  }, []);
+  const retry = useCallback(() => start(false), [start]);
+  const startSample = useCallback(() => start(true), [start]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- starting the camera is the effect's job
-    void start();
-    return () => streamRef.current?.getTracks().forEach((t) => t.stop());
-  }, [start]);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync camera access with the practice mode
+    if (autoStart) void retry();
+    return stop;
+  }, [autoStart, retry, stop]);
 
-  return { videoRef, state, retry: start, startSample };
+  return { videoRef, state, retry, startSample, stop };
 }

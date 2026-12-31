@@ -100,15 +100,3 @@ export function toCoach(a: Attempt | null | undefined): Coach {
       return { tone: "working", headline: "Can't quite read that", detail: "Write a little bigger and keep the page flat.", steps, canAskHint: false };
   }
 }
-
-/**
- * Fraction (0..1) of pixels whose brightness moved by more than `delta` between two
- * grayscale thumbnails. A newly written line changes a few pixels a lot; a hand's shadow
- * or lighting drift changes many a little, so this beats a mean difference at telling "new writing".
- */
-export function frameDiff(a: Uint8Array, b: Uint8Array, delta = 30): number {
-  if (a.length !== b.length || a.length === 0) return 1;
-  let changed = 0;
-  for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > delta) changed++;
-  return changed / a.length;
-}
