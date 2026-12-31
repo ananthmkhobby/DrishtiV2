@@ -39,13 +39,17 @@ async def get_scene(child_id: uuid.UUID, friend_id: str, db: DB, p: AnyPrincipal
     if friend is None:
         raise ACIError("FRIEND_NOT_FOUND", "I couldn't find that friend on this street.", 404)
     on = adventure_service.today()
-    return await friends_service.scene_for(db, friend, on, get_settings().openai_api_key or "", personalise.flavour_for(child.interests, on.toordinal() + len(friend.id)))
+    from app import llm_client
+
+    return await friends_service.scene_for(db, friend, on, llm_client.effective_chat_api_key(get_settings()), personalise.flavour_for(child.interests, on.toordinal() + len(friend.id)))
 
 
 @router.post("/kid/children/{child_id}/neighbourhood/{friend_id}/start")
 async def start(child_id: uuid.UUID, friend_id: str, body: StartIn, db: DB, p: AnyPrincipal):
     child = await _kid(db, child_id, p)
-    return await friends_service.start_chat(db, child, friend_id, body.mode, get_settings().openai_api_key or "")
+    from app import llm_client
+
+    return await friends_service.start_chat(db, child, friend_id, body.mode, llm_client.effective_chat_api_key(get_settings()))
 
 
 @router.post("/kid/children/{child_id}/neighbourhood/chat/{chat_id}/say")
@@ -60,11 +64,15 @@ async def say(child_id: uuid.UUID, chat_id: uuid.UUID, db: DB, p: AnyPrincipal, 
         heard = (await practice_service.transcribe_tutor_audio(await read_audio(audio), f"say.{_AUDIO_EXT[kind]}", settings)).strip()
         if not heard:
             raise ACIError("NO_SPEECH", "I didn't catch that. Try saying it again?", 422)
-    out = await friends_service.say(db, child, chat_id, heard, settings.openai_api_key or "")
+    from app import llm_client
+
+    out = await friends_service.say(db, child, chat_id, heard, llm_client.effective_chat_api_key(settings))
     return {**out, "heard": heard if audio is not None else None}
 
 
 @router.post("/kid/children/{child_id}/neighbourhood/chat/{chat_id}/finish")
 async def finish(child_id: uuid.UUID, chat_id: uuid.UUID, db: DB, p: AnyPrincipal):
     child = await _kid(db, child_id, p)
-    return await friends_service.finish(db, child, chat_id, get_settings().openai_api_key or "")
+    from app import llm_client
+
+    return await friends_service.finish(db, child, chat_id, llm_client.effective_chat_api_key(get_settings()))

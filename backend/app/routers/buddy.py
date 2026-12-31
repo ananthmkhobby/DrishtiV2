@@ -127,7 +127,10 @@ async def _flagged(client, text: str) -> bool:
     if not text.strip():
         return False
     try:
-        r = await client.moderations.create(model="omni-moderation-latest", input=text)
+        r = await asyncio.wait_for(
+            client.moderations.create(model="omni-moderation-latest", input=text),
+            timeout=25,
+        )
         return bool(r.results[0].flagged)
     except Exception as exc:  # moderation down: the prompt rules still apply
         log.warning("moderation unavailable: %s", exc)
@@ -147,15 +150,18 @@ async def chat(child_id: uuid.UUID, body: ChatIn, db: DB, p: AnyPrincipal, setti
     child = await family._child_for(db, child_id, p)
     _limit(child.id)
     name = child.name.split()[0]
-    if not settings.openai_api_key:
+    from app import llm_client
+
+    chat_key = llm_client.effective_chat_api_key(settings)
+    # Require BOTH a configured chat provider and an OpenAI moderation key so Buddy never runs unmoderated.
+    if not chat_key or not settings.openai_api_key:
         text, sugg = (_CANNED_SWITCH if body.greeted and not body.messages else _CANNED)[body.mode]
         return ChatOut(reply=text.format(name=name), mood="happy", suggestions=sugg)
 
-    from openai import AsyncOpenAI
-
-    client = AsyncOpenAI(api_key=settings.openai_api_key, timeout=25)
+    client = llm_client.get_chat_client(chat_key, settings=settings)
+    mod_client = llm_client.get_openai_client(settings.openai_api_key, settings=settings)
     last = next((m.content for m in reversed(body.messages) if m.role == "user"), "")
-    if await _flagged(client, last):
+    if await _flagged(mod_client, last):
         return ChatOut(
             reply=f"Hmm {name}, that's one to ask a grown-up about. Want to hear a fun fact or a joke instead?",
             mood="gentle", suggestions=["Tell me a joke", "A fun fact", "Ask about homework"],
@@ -171,8 +177,9 @@ async def chat(child_id: uuid.UUID, body: ChatIn, db: DB, p: AnyPrincipal, setti
             "(The child just moved to this activity. Do NOT greet them. In one short, warm line, start it.)" if body.greeted
             else "(The child just arrived. Greet them.)")}]
     try:
+        chat_model = llm_client.resolve_chat_model(settings.buddy_model, vision=False, settings=settings)
         r = await client.chat.completions.create(
-            model=settings.buddy_model, temperature=0.8, max_tokens=350,
+            model=chat_model, temperature=0.8, max_tokens=350, timeout=25,
             response_format={"type": "json_object"},
             messages=[{"role": "system", "content": system}, *history],
         )
@@ -191,7 +198,7 @@ async def chat(child_id: uuid.UUID, body: ChatIn, db: DB, p: AnyPrincipal, setti
         if is_ai_down(exc):
             raise ACIError(RESTING_CODE, RESTING, 503) from exc
         raise ACIError("BUDDY_UNAVAILABLE", "I lost my words for a second. Try again!", 502) from exc
-    if await _flagged(client, reply):
+    if await _flagged(mod_client, reply):
         reply, data = f"Let's talk about something fun instead, {name}! Want a joke?", {"mood": "gentle"}
     mood = data.get("mood") if data.get("mood") in MOODS else "happy"
     sugg = [str(s)[:40] for s in (data.get("suggestions") or []) if isinstance(s, str)][:3]
@@ -235,10 +242,13 @@ async def material(
             raise ACIError("PDF_NO_TEXT", "That PDF has no text I can read. Try showing me a photo of the page.", 400)
         return MaterialOut(text=text.strip()[:14000])
     if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":
+        from app import llm_client
         from app.ocr import scan_pipeline as scan  # cleans the photo, reads it offline, asks AI only about the hard lines
 
         try:
-            result = await scan.scan_page(data, api_key=settings.openai_api_key, model=settings.practice_vision_model)
+            result = await scan.scan_page(
+                data, api_key=llm_client.effective_chat_api_key(settings), model=settings.practice_vision_model,
+            )
         except scan.ScanError as exc:
             raise ACIError(exc.code, str(exc), 400) from exc
         except Exception as exc:
@@ -312,16 +322,16 @@ async def speak(child_id: uuid.UUID, body: SpeakIn, db: DB, p: AnyPrincipal, set
         raise ACIError("SLOW_DOWN", "Let's take a tiny breather. Try again in a moment.", 429)
     _SPEECH_CALLS[child.id].append(now)
 
-    from openai import AsyncOpenAI
+    from app import llm_client
 
-    client = AsyncOpenAI(api_key=settings.openai_api_key, timeout=25)
+    client = llm_client.get_openai_client(settings.openai_api_key, settings=settings)
     # The words come from the browser, so they are checked like anything else a child could cause to be said aloud.
     if await _flagged(client, text):
         raise ACIError("SPEECH_REFUSED", "I'd rather not say that one out loud.", 400)
     try:
         resp = await client.audio.speech.create(
             model=settings.buddy_tts_model, voice=settings.buddy_tts_voice, input=text,
-            instructions=_VOICE_STYLE + _VOICE_MOOD[body.mood], response_format="mp3",
+            instructions=_VOICE_STYLE + _VOICE_MOOD[body.mood], response_format="mp3", timeout=25,
         )
     except Exception as exc:
         log.warning("buddy speech failed: %s", exc)

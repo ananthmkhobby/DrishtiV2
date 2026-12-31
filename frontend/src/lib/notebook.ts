@@ -27,6 +27,80 @@ export function frameDiff(a: Uint8Array, b: Uint8Array, delta = 30): number {
   return changed / a.length;
 }
 
+export function meanBrightness(gray: Uint8Array): number {
+  if (gray.length === 0) return 255;
+  let sum = 0;
+  for (let i = 0; i < gray.length; i++) sum += gray[i];
+  return sum / gray.length;
+}
+
+let webpEncodeSupported: boolean | null = null;
+
+/**
+ * Capture a frame for live practice grading at max width 1280. Prefers WebP (~3x smaller than JPEG
+ * at the same pixel count), verifying `blob.type` because unsupported browsers silently return PNG.
+ */
+export async function captureAttemptImage(
+  video: HTMLVideoElement,
+  canvas: HTMLCanvasElement,
+  maxW = 1280,
+): Promise<Blob | null> {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const scale = Math.min(1, maxW / video.videoWidth);
+  canvas.width = Math.round(video.videoWidth * scale);
+  canvas.height = Math.round(video.videoHeight * scale);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+  if (webpEncodeSupported !== false) {
+    const webp = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/webp", 0.72));
+    if (webp && webp.type === "image/webp") {
+      webpEncodeSupported = true;
+      return webp;
+    }
+    webpEncodeSupported = false;
+  }
+  return new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.72));
+}
+
+/**
+ * Downscale large phone-camera worksheet/book photos in the browser (to max 2000 px JPEG) before upload.
+ * Non-image files (PDF, TXT) and already-small images pass through untouched.
+ */
+export async function shrinkImageFile(file: File, maxDim = 2000, quality = 0.82): Promise<File> {
+  if (!file.type.startsWith("image/") || typeof document === "undefined") return file;
+  if (file.size <= 500_000 && file.type === "image/jpeg") return file;
+  let url = "";
+  try {
+    url = URL.createObjectURL(file);
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const longest = Math.max(img.naturalWidth, img.naturalHeight);
+    if (!longest) return file;
+    const scale = Math.min(1, maxDim / longest);
+    if (scale === 1 && file.size <= 500_000) return file;
+    const cv = document.createElement("canvas");
+    cv.width = Math.round(img.naturalWidth * scale);
+    cv.height = Math.round(img.naturalHeight * scale);
+    const ctx = cv.getContext("2d");
+    if (!ctx) return file;
+    // Fill white before drawing so transparent PNGs (dark ink on alpha) never turn black as JPEG.
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.drawImage(img, 0, 0, cv.width, cv.height);
+    const blob = await new Promise<Blob | null>((r) => cv.toBlob(r, "image/jpeg", quality));
+    if (!blob || blob.size >= file.size) return file;
+    const name = file.name.replace(/\.[^.]+$/, "") + ".jpg";
+    return new File([blob], name, { type: "image/jpeg" });
+  } catch {
+    return file;
+  } finally {
+    if (url) URL.revokeObjectURL(url);
+  }
+}
+
 export async function photograph(video: HTMLVideoElement, page: HTMLCanvasElement) {
   const scale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
   page.width = Math.round(video.videoWidth * scale);

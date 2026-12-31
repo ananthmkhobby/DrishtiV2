@@ -210,9 +210,10 @@ export const nextQuestion = (stationId: string) =>
   request<Progress>("station", `/practice-stations/${stationId}/next`, { method: "POST" });
 
 /** `fresh`: the page changed or the child asked to check, so this is a new reply, even if the words match the last one ("I don't know" again). */
-export function uploadAttempt(stationId: string, jpeg: Blob, fresh = false): Promise<Attempt> {
+export function uploadAttempt(stationId: string, image: Blob, fresh = false): Promise<Attempt> {
   const form = new FormData();
-  form.append("image", jpeg, "page.jpg");
+  const filename = image.type === "image/webp" ? "page.webp" : "page.jpg";
+  form.append("image", image, filename);
   form.append("fresh", fresh ? "1" : "0");
   return request<Attempt>("station", `/practice-stations/${stationId}/attempts`, { method: "POST", body: form });
 }

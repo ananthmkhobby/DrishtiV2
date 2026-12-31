@@ -336,7 +336,9 @@ async def start_chapter(db, settings, parent_id: uuid.UUID, req: Request, child_
     grade = (kids[0].grade if len(kids) == 1 and kids[0].grade else book.grade) or ""
     req.subject = subject
     ws = await create_row(db, parent_id, f"{subject}: {label} worksheet", subject, grade, "chapter", label, kids[0].id if len(kids) == 1 else None)
-    api_key = settings.openai_api_key or ""
+    from app import llm_client
+
+    api_key = llm_client.effective_chat_api_key(settings)
 
     async def job():
         return await from_chapter(text, req, label, grade, api_key)
@@ -350,7 +352,9 @@ async def start_model(db, settings, parent_id: uuid.UUID, files: list[tuple[byte
     """Read the uploaded model paper now (a bad file should fail at once), then write the similar paper in the background."""
     model_text = await model_paper_text(files, scan_image)
     ws = await create_row(db, parent_id, title or "Practice paper", subject, grade, "model_paper", None, child_id)
-    api_key = settings.openai_api_key or ""
+    from app import llm_client
+
+    api_key = llm_client.effective_chat_api_key(settings)
 
     async def job():
         return await like_model(model_text, count, subject, grade, api_key)

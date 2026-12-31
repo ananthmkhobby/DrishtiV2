@@ -146,21 +146,46 @@ def deskew(image_bgr: np.ndarray) -> np.ndarray:
 
 
 _ROT_TTL = 300  # seconds a station's detected rotation is reused (the camera does not move that fast)
-_rot_cache: dict[str, tuple[int, float]] = {}  # ponytail: per process; a shared cache if we run several workers
+_rot_cache: dict[str, tuple[int, float, bool]] = {}  # station -> (deg, when, is_portrait)
+
+
+def _valid_cache_key(cache_key: str | None) -> str | None:
+    if not cache_key or cache_key == "None":
+        return None
+    return cache_key
+
+
+def cache_station_rotation(cache_key: str | None, deg: int, image_bgr: np.ndarray) -> None:
+    """Remember a confirmed rotation for this station (e.g. discovered by _retry_turned)."""
+    import time
+
+    key = _valid_cache_key(cache_key)
+    if key is None or deg not in (0, 90, 180, 270):
+        return
+    is_portrait = bool(image_bgr.shape[0] > image_bgr.shape[1])
+    now = time.monotonic()
+    _orient_cache[key] = (deg, False, now, is_portrait)
+    _rot_cache[key] = (deg, now, is_portrait)
 
 
 async def _model_rotation(image_bgr: np.ndarray, api_key: str) -> int:
     """Ask a small vision model how far to turn the photo clockwise so the writing reads upright: 0/90/180/270."""
     try:
-        from openai import AsyncOpenAI
+        from app import llm_client
 
         h, w = image_bgr.shape[:2]
         k = 640 / max(h, w)
-        ok, buf = cv2.imencode(".jpg", cv2.resize(image_bgr, (int(w * k), int(h * k))) if k < 1 else image_bgr, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        ok, buf = cv2.imencode(
+            ".jpg",
+            cv2.resize(image_bgr, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA) if k < 1 else image_bgr,
+            [cv2.IMWRITE_JPEG_QUALITY, 72, cv2.IMWRITE_JPEG_OPTIMIZE, 1],
+        )
         if not ok:
             return 0
-        resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
-            model="gpt-4o-mini", temperature=0, timeout=15, response_format={"type": "json_object"},
+        client = llm_client.get_chat_client(api_key)
+        model = llm_client.resolve_chat_model("gpt-4o-mini", vision=True)
+        resp = await client.chat.completions.create(
+            model=model, temperature=0, timeout=15, response_format={"type": "json_object"},
             messages=[{"role": "user", "content": [
                 {"type": "text", "text": 'Handwriting on paper or a desk was photographed. How many degrees must the photo be turned CLOCKWISE '
                                          'so the writing reads upright (left to right, top to bottom)? Reply JSON: {"rotate": 0|90|180|270}. '
@@ -210,68 +235,162 @@ def _turn(image_bgr: np.ndarray, deg: int, mirrored: bool) -> np.ndarray:
             270: cv2.rotate(out, cv2.ROTATE_90_COUNTERCLOCKWISE)}[deg]
 
 
-_orient_cache: dict[str, tuple[int, bool, float]] = {}  # station -> (turn, mirrored, when): a camera keeps being held the same way
+_orient_cache: dict[str, tuple[int, bool, float, bool]] = {}  # station -> (turn, mirrored, when, is_portrait)
 
 
-async def orient(image_bgr: np.ndarray, api_key: str, cache_key: str) -> np.ndarray:
+def _detect_applied_rotation(orig: np.ndarray, rotated: np.ndarray) -> int:
+    """Which clockwise quarter-turn (0/90/180/270) turned `orig` into `rotated` (including square images)."""
+    if rotated is orig:
+        return 0
+    if rotated.shape == orig.shape:
+        if np.array_equal(rotated, orig):
+            return 0
+        if np.array_equal(rotated, cv2.rotate(orig, cv2.ROTATE_180)):
+            return 180
+        # Square images keep identical shape on 90/270 turns as well.
+        if orig.shape[0] == orig.shape[1]:
+            if np.array_equal(rotated, cv2.rotate(orig, cv2.ROTATE_90_CLOCKWISE)):
+                return 90
+            if np.array_equal(rotated, cv2.rotate(orig, cv2.ROTATE_90_COUNTERCLOCKWISE)):
+                return 270
+        return 0
+    if rotated.shape[:2] == (orig.shape[1], orig.shape[0]):
+        if np.array_equal(rotated, cv2.rotate(orig, cv2.ROTATE_90_CLOCKWISE)):
+            return 90
+        if np.array_equal(rotated, cv2.rotate(orig, cv2.ROTATE_90_COUNTERCLOCKWISE)):
+            return 270
+    return 0
+
+
+def _orient_sync_check(
+    image_bgr: np.ndarray, key: str | None, is_portrait: bool,
+) -> tuple[np.ndarray, float | None, bool, int, bool]:
     """
-    Upright the page whatever way it is held: turned 90/180/270, mirrored (a selfie camera), or tilted. Every turn is CHECKED by
-    whether the writing then reads better, because a guess about orientation (Tesseract's, or the vision model's, which was
-    measured to turn an upright page about one time in three) is worse than leaving the photo alone.
-      1. Already readable the way it is: leave it.
-      2. Otherwise try the way this camera was fixed last time, then all eight ways (4 turns, mirrored or not) and keep the best
-         only if it clearly reads better.
-      3. Tesseract unavailable, or no way reads at all: ask a small vision model, and use its answer only when there is
-         nothing to check it against.
-    Then the leftover tilt is straightened.
+    Run Tesseract orientation + readability checks in a worker thread.
+    Returns (oriented_img, base_score, resolved, applied_deg, applied_mirrored).
     """
     import time
 
+    now = time.monotonic()
+    if key is not None:
+        hit = _orient_cache.get(key)
+        if hit is not None:
+            deg, mirrored, when, cached_portrait = hit
+            if cached_portrait != is_portrait:
+                _orient_cache.pop(key, None)
+                _rot_cache.pop(key, None)
+            elif now - when < _ROT_TTL:
+                if (deg, mirrored) == (0, False):
+                    # One quick readability check confirms the page wasn't turned upside down
+                    # since upright was cached, while still skipping OSD + 8-way search.
+                    s_up = _readability(image_bgr)
+                    if s_up is None or s_up >= _GOOD_WORDS:
+                        return image_bgr, s_up, True, 0, False
+                    _orient_cache.pop(key, None)
+                    _rot_cache.pop(key, None)
+                else:
+                    cand = _turn(image_bgr, deg, mirrored)
+                    # Keep the cached turn when Tesseract cannot read handwriting at all (0 on both),
+                    # and drop it ONLY if the unturned photo reads clearly better (notebook turned back upright).
+                    s_cand = _readability(cand)
+                    if s_cand is None or s_cand >= 3:
+                        return cand, s_cand, True, deg, mirrored
+                    s_raw = _readability(image_bgr)
+                    if s_raw is not None and s_raw >= 3 and s_raw > s_cand:
+                        _orient_cache.pop(key, None)
+                        _rot_cache.pop(key, None)
+                    else:
+                        return cand, s_cand, True, deg, mirrored
+
     out = _rotate_cardinal(image_bgr)
+    cardinal_deg = _detect_applied_rotation(image_bgr, out)
     base = _readability(out)
     if base is not None and base >= _GOOD_WORDS:
-        _orient_cache[cache_key] = (0, False, time.monotonic())
-        return deskew(out)
+        if key is not None:
+            # Cache the turn that was ACTUALLY applied (0 if already upright, else 90/180/270).
+            _orient_cache[key] = (cardinal_deg, False, now, is_portrait)
+        return out, base, True, cardinal_deg, False
 
     if base is not None:
         def clearly_better(s: float, ref: float) -> bool:
             return s >= 3 and s >= ref * _VARIANT_MARGIN + 1
-        hit = _orient_cache.get(cache_key)
-        if hit and time.monotonic() - hit[2] < _ROT_TTL and (hit[0], hit[1]) != (0, False):
-            cand = _turn(image_bgr, hit[0], hit[1])
-            s = _readability(cand)
-            if s is not None and clearly_better(s, base):
-                return deskew(cand)
-        best, best_s, best_key = out, base, (0, False)
+
+        best_s, best_key = base, (cardinal_deg, False)
         for mirrored in (False, True):
             for deg in (0, 90, 180, 270):
-                if (deg, mirrored) == (0, False):
+                if (deg, mirrored) == (cardinal_deg, False):
                     continue
                 s = _readability(_turn(image_bgr, deg, mirrored))
                 if s is not None and s > best_s:
                     best_s, best_key = s, (deg, mirrored)
-        if best_key != (0, False) and clearly_better(best_s, base):
+        if best_key != (cardinal_deg, False) and clearly_better(best_s, base):
             logger.info("orient: turning %d degrees%s (reads %.0f words instead of %.0f)", best_key[0], ", mirrored" if best_key[1] else "", best_s, base)
-            _orient_cache[cache_key] = (best_key[0], best_key[1], time.monotonic())
-            return deskew(_turn(image_bgr, *best_key))
-        if best_s >= 3 or not api_key:
-            return deskew(out)         # it reads a little: nothing clearly better, so leave it as it is
+            if key is not None:
+                _orient_cache[key] = (best_key[0], best_key[1], now, is_portrait)
+            return _turn(image_bgr, *best_key), best_s, True, best_key[0], best_key[1]
+        if best_s >= 3:
+            # Readable enough without a clearly better turn, but below _GOOD_WORDS: do not cache inconclusive upright.
+            return out, best_s, True, cardinal_deg, False
+        return out, best_s, False, cardinal_deg, False
+    return out, None, False, cardinal_deg, False
 
-    # Nothing to check against (no Tesseract, or the page reads nowhere in any orientation, as real handwriting often does): the
-    # vision model's word. It is wrong about one time in three on an upright page, so it is asked twice and acted on only when both
-    # answers agree. Once per station per few minutes.
+
+async def orient_with_info(
+    image_bgr: np.ndarray, api_key: str, cache_key: str | None,
+) -> tuple[np.ndarray, int, bool]:
+    """
+    Like orient(), also returning (applied_deg, applied_mirrored) relative to `image_bgr` so
+    downstream retries (_retry_turned) compose rotations relative to the raw photo.
+    """
+    import time
+
+    key = _valid_cache_key(cache_key)
+    is_portrait = bool(image_bgr.shape[0] > image_bgr.shape[1])
+    out, _, resolved, applied_deg, applied_mirrored = await asyncio.to_thread(
+        _orient_sync_check, image_bgr, key, is_portrait,
+    )
+    if resolved or not api_key:
+        return await asyncio.to_thread(deskew, out), applied_deg, applied_mirrored
+
     if out is image_bgr and api_key:
-        hit = _rot_cache.get(cache_key)
-        if hit and time.monotonic() - hit[1] < _ROT_TTL:
-            deg = hit[0]
-        else:
+        deg = None
+        if key is not None:
+            hit = _rot_cache.get(key)
+            if hit is not None:
+                c_deg, c_when, c_portrait = hit
+                if c_portrait != is_portrait:
+                    _rot_cache.pop(key, None)
+                    _orient_cache.pop(key, None)
+                elif time.monotonic() - c_when < _ROT_TTL:
+                    deg = c_deg
+        if deg is None:
             first, second = await asyncio.gather(_model_rotation(image_bgr, api_key), _model_rotation(image_bgr, api_key))
-            deg = first if first == second else 0
-            _rot_cache[cache_key] = (deg, time.monotonic())
+            agreed = first == second
+            deg = first if agreed else 0
+            if key is not None and agreed:
+                now = time.monotonic()
+                _rot_cache[key] = (deg, now, is_portrait)
+                if deg:
+                    _orient_cache[key] = (deg, False, now, is_portrait)
         if deg:
             logger.info("orient: model says turn %d degrees", deg)
-            out = _turn(image_bgr, deg, False)
-    return deskew(out)
+            out = await asyncio.to_thread(_turn, image_bgr, deg, False)
+            applied_deg = deg
+    return await asyncio.to_thread(deskew, out), applied_deg, applied_mirrored
+
+
+import contextvars
+
+_last_orient_deg: contextvars.ContextVar[int] = contextvars.ContextVar("last_orient_deg", default=0)
+
+
+async def orient(image_bgr: np.ndarray, api_key: str, cache_key: str | None) -> np.ndarray:
+    """
+    Upright the page whatever way it is held: turned 90/180/270, mirrored (a selfie camera), or tilted.
+    """
+    out, applied_deg, _ = await orient_with_info(image_bgr, api_key, cache_key)
+    _last_orient_deg.set(applied_deg)
+    return out
 
 
 def auto_orient(image_bgr: np.ndarray) -> np.ndarray:
@@ -583,21 +702,81 @@ def locate_arithmetic_column(image_bgr: np.ndarray, step_bbox: list[float], colu
 # encodes images the same way rather than drifting per call site.
 # ---------------------------------------------------------------------------
 
-def encode_for_vision(img: np.ndarray, target_min_dim: int = 1024) -> str:
+def encode_for_vision(
+    img: np.ndarray,
+    target_min_dim: int | None = None,
+    *,
+    max_short_side: int = 768,
+    max_long_side: int = 2048,
+    quality: int = 80,
+) -> str:
+    """
+    Encode a full page for the Vision API without wasteful upscaling.
+    OpenAI's high-detail vision caps the long side at 2048 px and the short side at 768 px,
+    so matching those exact bounds in color at quality 80 cuts payload ~3.5x cleanly.
+    `target_min_dim` is kept for signature compatibility with older callers.
+    """
+    _ = target_min_dim
     h, w = img.shape[:2]
-    result = img.copy()
-    rh, rw = h, w
-    while min(rh, rw) < target_min_dim:
-        step = min(2.0, target_min_dim / max(min(rh, rw), 1))
-        rw2, rh2 = int(rw * step), int(rh * step)
-        result = cv2.resize(result, (rw2, rh2), interpolation=cv2.INTER_LANCZOS4)
-        rh, rw = rh2, rw2
-    if max(rh, rw) > 2048:
-        sc = 2048 / max(rh, rw)
-        result = cv2.resize(result, (int(rw * sc), int(rh * sc)), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", result, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    result = img
+    short_side, long_side = min(h, w), max(h, w)
+    scale = 1.0
+    if short_side > max_short_side:
+        scale = min(scale, max_short_side / short_side)
+    if long_side * scale > max_long_side:
+        scale = min(scale, max_long_side / long_side)
+    if scale < 1.0:
+        result = cv2.resize(
+            result,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    ok, buf = cv2.imencode(
+        ".jpg", result, [cv2.IMWRITE_JPEG_QUALITY, quality, cv2.IMWRITE_JPEG_OPTIMIZE, 1],
+    )
     if not ok:
         raise RuntimeError("cv2.imencode failed for vision encoding")
+    return base64.b64encode(buf.tobytes()).decode("utf-8")
+
+
+def encode_crop_for_vision(
+    img: np.ndarray,
+    *,
+    target_height: int = 160,
+    max_scale: float = 4.0,
+    max_long_side: int = 1536,
+    quality: int = 82,
+) -> str:
+    """
+    Encode a magnified single-line crop (used by reread_step before blaming a child).
+    Enlarges small crops up to `target_height` (capped at `max_scale` and `max_long_side`)
+    so small digits and signs stay crisp.
+    """
+    h, w = img.shape[:2]
+    result = img
+    if h < target_height and h > 0:
+        scale = min(max_scale, target_height / h)
+        if max(h, w) * scale > max_long_side:
+            scale = max_long_side / max(h, w)
+        if scale > 1.0:
+            result = cv2.resize(
+                result,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+    rh, rw = result.shape[:2]
+    if max(rh, rw) > max_long_side:
+        sc = max_long_side / max(rh, rw)
+        result = cv2.resize(
+            result,
+            (max(1, int(round(rw * sc))), max(1, int(round(rh * sc)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    ok, buf = cv2.imencode(
+        ".jpg", result, [cv2.IMWRITE_JPEG_QUALITY, quality, cv2.IMWRITE_JPEG_OPTIMIZE, 1],
+    )
+    if not ok:
+        raise RuntimeError("cv2.imencode failed for crop vision encoding")
     return base64.b64encode(buf.tobytes()).decode("utf-8")
 
 
@@ -820,18 +999,22 @@ async def extract_steps(
         return {"steps": [], "overall_confidence": 0.0, "empty_reason": "error", "diagram_context": None, "error": "no_api_key"}
 
     try:
-        from openai import AsyncOpenAI
+        from app import llm_client
+        client = llm_client.get_chat_client(api_key)
+        resolved_model = llm_client.resolve_chat_model(model, vision=True)
     except ImportError:
         return {"steps": [], "overall_confidence": 0.0, "empty_reason": "error", "diagram_context": None, "error": "openai_client_unavailable"}
+    except Exception as exc:
+        logger.warning("Practice step extraction: client setup failed: %s", exc)
+        return {"steps": [], "overall_confidence": 0.0, "empty_reason": "error", "diagram_context": None, "error": str(exc)}
 
     try:
-        b64 = encode_for_vision(image_bgr)
-        halves = [encode_for_vision(x) for x in zoom_halves(image_bgr)] if zoom else []
+        b64 = await asyncio.to_thread(encode_for_vision, image_bgr)
+        halves = [await asyncio.to_thread(encode_for_vision, x) for x in zoom_halves(image_bgr)] if zoom else []
     except Exception as exc:
         logger.warning("Practice step extraction: encode failed: %s", exc)
         return {"steps": [], "overall_confidence": 0.0, "empty_reason": "error", "diagram_context": None, "error": "encode_failed"}
 
-    client = AsyncOpenAI(api_key=api_key)
     subject_addendum = _EXTRACTION_SUBJECT_ADDENDA.get(_normalize_subject_key(subject), "")
     prompt = _STEP_EXTRACTION_PROMPT.format(question_text=question_text[:1000], subject_addendum=subject_addendum)
     if halves:
@@ -844,7 +1027,7 @@ async def extract_steps(
 
     try:
         resp = await client.chat.completions.create(
-            model=model,
+            model=resolved_model,
             temperature=0,
             timeout=timeout_sec,
             messages=[
@@ -952,11 +1135,13 @@ async def reread_step(
     if crop is None or not api_key:
         return None
     try:
-        from openai import AsyncOpenAI
+        from app import llm_client
 
-        b64 = encode_for_vision(crop, target_min_dim=512)
-        resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
-            model=model, temperature=0, timeout=timeout_sec, response_format={"type": "json_object"},
+        b64 = await asyncio.to_thread(encode_crop_for_vision, crop)
+        client = llm_client.get_chat_client(api_key)
+        resolved_model = llm_client.resolve_chat_model(model, vision=True)
+        resp = await client.chat.completions.create(
+            model=resolved_model, temperature=0, timeout=timeout_sec, response_format={"type": "json_object"},
             messages=[{"role": "user", "content": [
                 {"type": "text", "text": _REREAD_PROMPT.format(question_text=question_text[:500], first=first[:300])},
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}},
@@ -1080,10 +1265,12 @@ async def upright_degrees(image_bgr: np.ndarray, api_key: str, model: str = "gpt
 
     async def pick(order: list[int]) -> int | None:
         try:
-            from openai import AsyncOpenAI
+            from app import llm_client
 
-            resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
-                model=model, temperature=0, timeout=25, response_format={"type": "json_object"},
+            client = llm_client.get_chat_client(api_key)
+            resolved_model = llm_client.resolve_chat_model(model, vision=True)
+            resp = await client.chat.completions.create(
+                model=resolved_model, temperature=0, timeout=25, response_format={"type": "json_object"},
                 messages=[{"role": "user", "content": [
                     {"type": "text", "text": "Four copies of the same photo of a handwritten page, each turned a different way and labelled A, B, C and D. "
                                              "Exactly one shows the handwriting upright (readable left to right, top to bottom, letters the right way up). "
@@ -1206,12 +1393,14 @@ async def locate_lines(image_bgr: np.ndarray, texts: list[str], api_key: str, mo
     if not api_key or not texts:
         return None
     try:
-        from openai import AsyncOpenAI
+        from app import llm_client
 
-        b64 = encode_for_vision(_grid_image(image_bgr), target_min_dim=1000)
+        b64 = await asyncio.to_thread(encode_for_vision, _grid_image(image_bgr))
         listing = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
-        resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
-            model=model, temperature=0, timeout=timeout_sec, response_format={"type": "json_object"},
+        client = llm_client.get_chat_client(api_key)
+        resolved_model = llm_client.resolve_chat_model(model, vision=True)
+        resp = await client.chat.completions.create(
+            model=resolved_model, temperature=0, timeout=timeout_sec, response_format={"type": "json_object"},
             messages=[{"role": "user", "content": [
                 {"type": "text", "text": "This photo is cut into cells by orange lines. Each cell has a small red label in its top-left corner: a column letter (A-J, left to right) "
                                          "and a row number (1-10, top to bottom), e.g. C4. These handwritten lines are on the page:\n" + listing + "\n"
@@ -1248,16 +1437,21 @@ def _is_subsequence(small: str, big: str) -> bool:
     return all(ch in it for ch in small)
 
 
-async def blind_page_read(image_bgr: np.ndarray, api_key: str, model: str = "gpt-4o", timeout_sec: int = 30) -> list[str] | None:
+async def blind_page_read(
+    image_bgr: np.ndarray, api_key: str, model: str = "gpt-4o", timeout_sec: int = 30, *, is_crop: bool = False,
+) -> list[str] | None:
     """The page's handwriting read by a model that is told neither the question nor the first reading, so it cannot lean toward the expected answer."""
     if not api_key:
         return None
     try:
-        from openai import AsyncOpenAI
+        from app import llm_client
 
-        b64 = encode_for_vision(image_bgr)
-        resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
-            model=model, temperature=0, timeout=timeout_sec, response_format={"type": "json_object"},
+        encoder = encode_crop_for_vision if is_crop else encode_for_vision
+        b64 = await asyncio.to_thread(encoder, image_bgr)
+        client = llm_client.get_chat_client(api_key)
+        resolved_model = llm_client.resolve_chat_model(model, vision=True)
+        resp = await client.chat.completions.create(
+            model=resolved_model, temperature=0, timeout=timeout_sec, response_format={"type": "json_object"},
             messages=[{"role": "user", "content": [
                 {"type": "text", "text": _BLIND_PROMPT},
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}},
@@ -1368,18 +1562,23 @@ async def extract_steps_from_text(
         return {"steps": [], "overall_confidence": 0.0, "empty_reason": "error", "error": "no_api_key"}
 
     try:
-        from openai import AsyncOpenAI
+        from app import llm_client
+
+        client = llm_client.get_chat_client(api_key)
+        resolved_model = llm_client.resolve_chat_model("gpt-4o-mini", vision=False)
     except ImportError:
         return {"steps": [], "overall_confidence": 0.0, "empty_reason": "error", "error": "openai_client_unavailable"}
+    except Exception as exc:
+        logger.warning("Practice text step extraction: client setup failed: %s", exc)
+        return {"steps": [], "overall_confidence": 0.0, "empty_reason": "error", "error": str(exc)}
 
-    client = AsyncOpenAI(api_key=api_key)
     prompt = _TEXT_STEP_EXTRACTION_PROMPT.format(
         question_text=question_text[:1000], transcript=transcript[:4000],
     )
 
     try:
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=resolved_model,
             temperature=0,
             timeout=timeout_sec,
             messages=[{"role": "user", "content": prompt}],
@@ -1595,7 +1794,12 @@ def check_bare_expression_equality(prev_step_text: str, curr_step_text: str) -> 
     """
     if "=" in prev_step_text or "=" in curr_step_text:
         return None  # one of these already has its own equation-based check
-    if not re.search(r"[+\-*/^]", prev_step_text.strip().lstrip("-")):
+    prev_stripped, curr_stripped = prev_step_text.strip(), curr_step_text.strip()
+    # Stacked column arithmetic ("47", "+38", "85") puts a binary operator at the start of a line:
+    # "+38" is a second addend, not a standalone expression equal to "85".
+    if re.match(r"^[+*/×÷^]", prev_stripped) or re.match(r"^[+*/×÷^]", curr_stripped):
+        return None
+    if not re.search(r"[+\-*/^×÷]", prev_stripped.lstrip("+-")):
         return None  # prev isn't a calculation (just another bare value) — not safely comparable
 
     import sympy

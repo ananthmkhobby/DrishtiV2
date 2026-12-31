@@ -360,6 +360,8 @@ async def build(db, parent_id: uuid.UUID, kids: list[Child], tasks: list[Task], 
         # The book's questions have no answers: write a key for each from the book's own text, in the background.
         src = (_book_text(chapter.book, chapter.first, chapter.last) if chapter else
                _book_text(found.book, max(1, found.page - 4), found.page + 1) if found else "")
-        answer_keys.schedule(s.id, src, get_settings().openai_api_key or "", t.subject, (kids[0].grade if len(kids) == 1 else None))
+        from app import llm_client
+
+        answer_keys.schedule(s.id, src, llm_client.effective_chat_api_key(get_settings()), t.subject, (kids[0].grade if len(kids) == 1 else None))
         built.lines.append(msg)
     return built

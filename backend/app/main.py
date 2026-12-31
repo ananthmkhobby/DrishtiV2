@@ -55,7 +55,12 @@ async def lifespan(app: FastAPI):
     import pathlib
     pathlib.Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
     await _recover_stuck_processing()
-    yield
+    try:
+        yield
+    finally:
+        from app import llm_client
+
+        await llm_client.close_all()
 
 
 def create_app() -> FastAPI:

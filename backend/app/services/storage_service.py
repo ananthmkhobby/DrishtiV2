@@ -4,10 +4,32 @@ Storage service — saves uploaded frame images.
 MVP: local filesystem under UPLOAD_DIR.
 Phase 2: swap to S3 by setting USE_S3=true.
 """
+import asyncio
+import io
 import uuid
 import aiofiles
 from pathlib import Path
 from app.config import get_settings
+from app.uploads import image_extension
+
+_s3_clients: dict[tuple[str, str, str], object] = {}
+
+
+def _get_s3_client():
+    import boto3
+
+    settings = get_settings()
+    key = (settings.aws_region, settings.aws_access_key_id, settings.aws_secret_access_key)
+    client = _s3_clients.get(key)
+    if client is None:
+        client = boto3.client(
+            "s3",
+            region_name=settings.aws_region,
+            aws_access_key_id=settings.aws_access_key_id,
+            aws_secret_access_key=settings.aws_secret_access_key,
+        )
+        _s3_clients[key] = client
+    return client
 
 
 async def delete_blob(path: str | None) -> None:
@@ -22,19 +44,12 @@ async def delete_blob(path: str | None) -> None:
         return
     try:
         if path.startswith("s3://"):
-            import boto3
-            settings = get_settings()
             without_prefix = path[len("s3://"):]
             bucket, _, key = without_prefix.partition("/")
-            s3 = boto3.client(
-                "s3",
-                region_name=settings.aws_region,
-                aws_access_key_id=settings.aws_access_key_id,
-                aws_secret_access_key=settings.aws_secret_access_key,
-            )
-            s3.delete_object(Bucket=bucket, Key=key)
+            s3 = _get_s3_client()
+            await asyncio.to_thread(s3.delete_object, Bucket=bucket, Key=key)
         else:
-            Path(path).unlink(missing_ok=True)
+            await asyncio.to_thread(Path(path).unlink, missing_ok=True)
     except Exception:
         pass
 
@@ -51,41 +66,32 @@ async def load_frame_bytes(image_path: str) -> bytes:
 
 
 async def _load_from_s3(s3_path: str) -> bytes:
-    """Download object from S3. s3_path format: s3://bucket/key"""
-    import io
-    import boto3
-    settings = get_settings()
-    # Parse s3://bucket/key
+    """Download object from S3 without blocking the event loop. s3_path format: s3://bucket/key"""
     without_prefix = s3_path[len("s3://"):]
     bucket, _, key = without_prefix.partition("/")
-    s3 = boto3.client(
-        "s3",
-        region_name=settings.aws_region,
-        aws_access_key_id=settings.aws_access_key_id,
-        aws_secret_access_key=settings.aws_secret_access_key,
-    )
-    buf = io.BytesIO()
-    s3.download_fileobj(bucket, key, buf)
-    return buf.getvalue()
+    s3 = _get_s3_client()
+
+    def _download() -> bytes:
+        buf = io.BytesIO()
+        s3.download_fileobj(bucket, key, buf)
+        return buf.getvalue()
+
+    return await asyncio.to_thread(_download)
 
 
 async def _save_blob_to_s3(session_id: uuid.UUID, file_id: str, data: bytes, ext: str, subfolder: str) -> str:
     """Upload any blob (audio/video/lesson-plan) to S3 and return the s3:// path."""
-    import boto3
     settings = get_settings()
     content_types = {
         "webm": "video/webm", "mp4": "video/mp4", "ogg": "audio/ogg",
         "wav": "audio/wav", "m4a": "audio/mp4", "pdf": "application/pdf",
         "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+        "webp": "image/webp",
     }
     key = f"sessions/{session_id}/{subfolder}/{file_id}.{ext}"
-    s3 = boto3.client(
-        "s3",
-        region_name=settings.aws_region,
-        aws_access_key_id=settings.aws_access_key_id,
-        aws_secret_access_key=settings.aws_secret_access_key,
-    )
-    s3.put_object(
+    s3 = _get_s3_client()
+    await asyncio.to_thread(
+        s3.put_object,
         Bucket=settings.s3_bucket,
         Key=key,
         Body=data,
@@ -97,7 +103,7 @@ async def _save_blob_to_s3(session_id: uuid.UUID, file_id: str, data: bytes, ext
 async def _save_blob_to_local(session_id: uuid.UUID, file_id: str, data: bytes, ext: str, subfolder: str) -> str:
     settings = get_settings()
     base = Path(settings.upload_dir) / "sessions" / str(session_id) / subfolder
-    base.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(base.mkdir, parents=True, exist_ok=True)
     path = base / f"{file_id}.{ext}"
     async with aiofiles.open(path, "wb") as f:
         await f.write(data)
@@ -105,11 +111,12 @@ async def _save_blob_to_local(session_id: uuid.UUID, file_id: str, data: bytes, 
 
 
 async def save_practice_attempt_image(session_id: uuid.UUID, attempt_id: str, data: bytes) -> str:
-    """Persist a ThinkStep guided-practice notebook capture and return its storage path."""
+    """Persist a ThinkStep guided-practice notebook capture with its real format and return its storage path."""
     settings = get_settings()
+    ext = image_extension(data)
     if settings.use_s3:
-        return await _save_blob_to_s3(session_id, attempt_id, data, "jpg", "practice_attempts")
-    return await _save_blob_to_local(session_id, attempt_id, data, "jpg", "practice_attempts")
+        return await _save_blob_to_s3(session_id, attempt_id, data, ext, "practice_attempts")
+    return await _save_blob_to_local(session_id, attempt_id, data, ext, "practice_attempts")
 
 
 async def save_practice_attempt_audio(session_id: uuid.UUID, attempt_id: str, data: bytes) -> str:

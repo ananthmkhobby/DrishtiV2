@@ -4,7 +4,7 @@ import { useCamera } from "@/hooks/useCamera";
 import {
   ApiError, askHelp as requestHelp, getAttempt, getProgress, nextQuestion, skipExplanation, uploadAttempt, type Attempt, type MistakeMark, type Progress,
 } from "@/lib/api";
-import { frameDiff, thumbnail } from "@/lib/notebook";
+import { captureAttemptImage, frameDiff, meanBrightness, thumbnail } from "@/lib/notebook";
 import { IDLE, isGuidance, mistakeOf, noteFor, stepViews, toCoach, type Coach, type StepView } from "@/lib/coach";
 
 const MIN_GAP_MS = 10000; // never upload a photo more often than this, unless the child asks ("check")
@@ -16,14 +16,7 @@ const REFRESH_MS = 20000; // re-check an unchanged page this often while still u
 const POLL_MS = 900;
 const POLL_TIMEOUT_MS = 60000;
 const MAX_W = 1280;
-
-function jpeg(video: HTMLVideoElement, canvas: HTMLCanvasElement): Promise<Blob | null> {
-  const scale = Math.min(1, MAX_W / video.videoWidth);
-  canvas.width = Math.round(video.videoWidth * scale);
-  canvas.height = Math.round(video.videoHeight * scale);
-  canvas.getContext("2d")?.drawImage(video, 0, 0, canvas.width, canvas.height);
-  return new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.72));
-}
+const MIN_BRIGHTNESS = 18; // reject pitch-dark frames on auto-capture before spending upload bandwidth
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -76,6 +69,7 @@ export function useLiveCoach(
   const emptyReads = useRef(0); // consecutive looks that read nothing: the page is not readable, so stop re-sending it at every flicker
   const force = useRef(false);
   const canvas = useRef<HTMLCanvasElement | null>(null);
+  const lookRef = useRef<(() => Promise<void>) | null>(null);
 
   const apply = useCallback((a: Attempt | null) => {
     attemptRef.current = a;
@@ -145,6 +139,20 @@ export function useLiveCoach(
     let live = true;
     canvas.current ??= document.createElement("canvas");
 
+    const pollMark = async (attemptId: string) => {
+      // Runs detached after the verdict so `busy` is already released and the child can tap Check immediately.
+      const t1 = Date.now();
+      while (live && attemptRef.current?.attempt_id === attemptId && Date.now() - t1 < 100000) {
+        await sleep(3000);
+        let a: Attempt;
+        try { a = await getAttempt(attemptId); } catch { continue; }
+        if (mistakeOf(a)) {
+          if (live && attemptRef.current?.attempt_id === attemptId) apply(a);
+          break;
+        }
+      }
+    };
+
     const settle = async (first: Attempt) => {
       let a = first;
       apply(a);
@@ -154,15 +162,9 @@ export function useLiveCoach(
         a = await getAttempt(a.attempt_id);
       }
       if (live) apply(a);
-      // The circle is drawn a little after the answer is ready (it takes several AI looks), so a mistake without one yet is checked again
-      // for a while, and the circle is added to the screen (and the big screen) when it arrives.
+      // The circle is drawn a little after the answer is ready, so check for it in the background without blocking Check.
       if (live && a.status === "complete" && a.error_step_index != null && !mistakeOf(a)) {
-        const t1 = Date.now();
-        while (live && attemptRef.current?.attempt_id === a.attempt_id && Date.now() - t1 < 100000) {
-          await sleep(3000);
-          try { a = await getAttempt(a.attempt_id); } catch { continue; }
-          if (mistakeOf(a)) { if (live && attemptRef.current?.attempt_id === a.attempt_id) apply(a); break; }
-        }
+        void pollMark(a.attempt_id);
       }
     };
 
@@ -175,7 +177,13 @@ export function useLiveCoach(
 
       const thumb = thumbnail(video, cv);
       if (!thumb) return;
-      if (rebase.current) { rebase.current = false; lastThumb.current = thumb; prevGlance.current = thumb; changedAt.current = 0; return; }
+      if (rebase.current) {
+        rebase.current = false;
+        lastThumb.current = thumb;
+        prevGlance.current = thumb;
+        changedAt.current = 0;
+        if (!force.current) return; // an explicit Check still proceeds after rebasing
+      }
       // wait until the page is still (a moving hand is not "finished writing"), but never more than MAX_WAIT_MS
       const still = !!prevGlance.current && frameDiff(thumb, prevGlance.current) <= STILL;
       prevGlance.current = thumb;
@@ -188,10 +196,15 @@ export function useLiveCoach(
       if (!force.current && !stale && !(changed && (still || waited))) return;
 
       if (!force.current && Date.now() - lastSentAt.current < MIN_GAP_MS) return;
+      // Client darkness pre-gate: skip pitch-dark auto-captures locally with zero network upload (never gate a forced Check).
+      if (!force.current && meanBrightness(thumb) < MIN_BRIGHTNESS) {
+        setNote("It's too dark. Add some light.");
+        return;
+      }
       const fresh = force.current || changed;
       busy.current = true;
       try {
-        const blob = await jpeg(video, cv);
+        const blob = await captureAttemptImage(video, cv, MAX_W);
         if (!blob) return;
         force.current = false;
         changedAt.current = 0;
@@ -208,9 +221,11 @@ export function useLiveCoach(
       }
     };
 
+    lookRef.current = look;
     const id = setInterval(() => void look(), LOOK_EVERY_MS);
     return () => {
       live = false;
+      lookRef.current = null;
       clearInterval(id);
     };
   }, [cameraReady, stationId, videoRef, apply, fail, refreshMs]);
@@ -247,6 +262,7 @@ export function useLiveCoach(
   /** Look again right now, even if the page hasn't changed. */
   const checkNow = useCallback(() => {
     force.current = true;
+    void lookRef.current?.();
   }, []);
 
   return { camera, coach, mistake, looking, note, reading, frameUrl, progress, applyProgress, error, authLost, askHint, askHelp, checkNow, goNext };

@@ -420,8 +420,10 @@ async def add_concept(body: ConceptIn, db: DB, p: AnyPrincipal, tid: CurrentGuar
     if demo.enabled(settings):  # DEMO
         lesson, drafted = demo.sample_lesson(body.subject, body.topic), demo.sample_questions(body.subject, body.topic, body.count)  # DEMO
     else:
+        from app import llm_client
+
         lesson, drafted = await practice_service.generate_concept(
-            body.subject, body.topic, parse_grade(grade), body.count, settings.openai_api_key or "",
+            body.subject, body.topic, parse_grade(grade), body.count, llm_client.effective_chat_api_key(settings),
         )
     if not drafted:
         raise ACIError("GENERATION_FAILED", "Couldn't write that lesson right now. Try again in a moment.", 502)
@@ -445,10 +447,14 @@ async def add_concept(body: ConceptIn, db: DB, p: AnyPrincipal, tid: CurrentGuar
 
 async def _scan_photo(data: bytes, settings: Settings, subject: str | None = None):
     """A photographed worksheet -> its text, by the same offline-first reader the buddy uses (AI only for hard lines)."""
+    from app import llm_client
     from app.ocr import scan_pipeline as scan
 
     try:
-        return await scan.scan_page(data, api_key=settings.openai_api_key, model=settings.practice_vision_model, subject=subject)
+        return await scan.scan_page(
+            data, api_key=llm_client.effective_chat_api_key(settings),
+            model=settings.practice_vision_model, subject=subject,
+        )
     except scan.ScanError as exc:
         raise ACIError(exc.code, str(exc), 400) from exc
     except Exception as exc:
@@ -1003,7 +1009,9 @@ async def station_explain(station_id: uuid.UUID, body: ExplainIn, db: DB, p: Sta
     if len(previous) >= answer_keys.MAX_EXPLANATIONS:
         raise ACIError("ENOUGH", "Still tricky? Ask your parent or teacher to sit with you on this one.", 409)
     child = await db.get(Child, st.child_id) if st.child_id else None
-    text = await answer_keys.explain(q, child.grade if child else None, previous, settings.openai_api_key or "")
+    from app import llm_client
+
+    text = await answer_keys.explain(q, child.grade if child else None, previous, llm_client.effective_chat_api_key(settings))
     if not text:
         raise ACIError("EXPLAIN_FAILED", "I couldn't explain it just now. Try once more.", 502)
     return {"text": text, "level": len(previous) + 1}
@@ -1079,8 +1087,11 @@ async def station_help(station_id: uuid.UUID, db: DB, p: StationAny, body: HelpI
         if said:
             a.validation_reason_code = "spoken_reply"
             a.recognized_steps = [{"text": said, "bbox": None, "confidence": 1.0}]
+        from app import llm_client
+
         await tutor.respond(db, a, q, written, round_no, sess.teacher_id if sess else None, (child.grade if child else None) or (sess.grade if sess else None),
-                            list(dict.fromkeys(x.hint_text for x in prior if x.hint_text and x.validation_reason_code != tutor.CARRIED))[:3], settings.openai_api_key or "", still_stuck=not said, spoken=bool(said))
+                            list(dict.fromkeys(x.hint_text for x in prior if x.hint_text and x.validation_reason_code != tutor.CARRIED))[:3],
+                            llm_client.effective_chat_api_key(settings), still_stuck=not said, spoken=bool(said))
         if a.student_state == "stuck" and said and round_no > tutor.MAX_GUIDED:
             tutor.hand_over(a)       # the fifth try, and still not there
     db.add(a)
@@ -1120,7 +1131,9 @@ async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny, settings:
     if not (q.final_answer or {}).get("text"):   # no key yet: the AI works out the best answer, from the textbook where there is one
         from app import answer_keys
         sess_row = await db.get(Session, q.session_id)
-        await answer_keys.ensure_key(db, q, sess_row.teacher_id, settings.openai_api_key or "", sess_row.grade)
+        from app import llm_client
+
+        await answer_keys.ensure_key(db, q, sess_row.teacher_id, llm_client.effective_chat_api_key(settings), sess_row.grade)
     text = (q.final_answer or {}).get("text")
     if not text:
         raise ACIError("NO_ANSWER_KEY", "I couldn't work out the answer to this one. Ask your parent or teacher.", 404)

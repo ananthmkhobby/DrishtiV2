@@ -93,8 +93,8 @@ def snap_line_box(image_bgr: np.ndarray, box: list[float]) -> tuple[list[float],
     return [x1, round(top, 1), x2, round(bottom, 1)], len(hit)
 
 
-def _b64(img: np.ndarray, quality: int = 88) -> str:
-    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+def _b64(img: np.ndarray, quality: int = 82) -> str:
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality, cv2.IMWRITE_JPEG_OPTIMIZE, 1])
     if not ok:
         raise ValueError("encode failed")
     return base64.b64encode(buf.tobytes()).decode()
@@ -238,10 +238,12 @@ async def pinpoint(image_bgr: np.ndarray, line_box: list[float], line_text: str,
     if not api_key or not line_box or len(line_box) != 4:
         return None
     try:
-        from openai import AsyncOpenAI
-    except ImportError:
+        from app import llm_client
+
+        client = llm_client.get_chat_client(api_key)
+        model = llm_client.resolve_chat_model(model, vision=True)
+    except Exception:
         return None
-    client = AsyncOpenAI(api_key=api_key)
     h, w = image_bgr.shape[:2]
     try:
         crop, (px0, py0, px1, py1), k = crop_line(image_bgr, line_box)

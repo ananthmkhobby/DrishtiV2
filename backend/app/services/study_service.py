@@ -85,18 +85,20 @@ async def extract_page(image_bgr: np.ndarray, api_key: str, timeout_sec: int = 6
     if not api_key:
         raise ACIError("AI_UNAVAILABLE", "The AI connection isn't set up, so I can't read pages yet.", 503)
     try:
-        from openai import AsyncOpenAI
+        from app import llm_client
 
         b64 = practice_engine.encode_for_vision(image_bgr)
-        resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
-            model="gpt-4o", temperature=0, timeout=timeout_sec, max_tokens=4000,
+        client = llm_client.get_chat_client(api_key)
+        model = llm_client.resolve_chat_model("gpt-4o", vision=True)
+        resp = await client.chat.completions.create(
+            model=model, temperature=0, timeout=timeout_sec, max_tokens=4000,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": [
                 {"type": "text", "text": _PAGE_PROMPT},
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}},
             ]}],
         )
-        ai_usage.record("read_page", "gpt-4o", resp)
+        ai_usage.record("read_page", model, resp)
         data = _json(resp.choices[0].message.content or "")
     except ACIError:
         raise
@@ -213,14 +215,16 @@ Output ONLY JSON: {"gives_answer": true | false}. If you are unsure, say true.""
 
 
 async def _chat(api_key: str, system: str, messages: list[dict], model: str, temperature: float, timeout: int = 40, purpose: str = "study", max_tokens: int = 400) -> str:
-    from openai import AsyncOpenAI
+    from app import llm_client
 
-    resp = await AsyncOpenAI(api_key=api_key).chat.completions.create(
-        model=model, temperature=temperature, timeout=timeout, max_tokens=max_tokens,
+    client = llm_client.get_chat_client(api_key)
+    resolved_model = llm_client.resolve_chat_model(model, vision=False)
+    resp = await client.chat.completions.create(
+        model=resolved_model, temperature=temperature, timeout=timeout, max_tokens=max_tokens,
         response_format={"type": "json_object"},  # without it the model sometimes answers in plain prose
         messages=[{"role": "system", "content": system}, *messages],
     )
-    ai_usage.record(purpose, model, resp)
+    ai_usage.record(purpose, resolved_model, resp)
     return resp.choices[0].message.content or ""
 
 
@@ -425,11 +429,14 @@ async def hint_for(db: AsyncSession, question: PracticeQuestion, level: int, val
     hit = await cache_get(db, question.id, "hint", key)
     if hit:
         return hit["hint"], int(hit.get("level", level))
-    reference = await reference_answer(db, question, settings.openai_api_key or "")
+    from app import llm_client
+
+    chat_key = llm_client.effective_chat_api_key(settings)
+    reference = await reference_answer(db, question, chat_key)
     text, effective = await practice_service.generate_safe_hint(
         question, level, validation, grade=grade,
         ollama_base_url=settings.ollama_base_url, ollama_model=settings.ollama_brain_model,
-        openai_api_key=settings.openai_api_key or "", local_enabled=settings.practice_local_llm_enabled,
+        openai_api_key=chat_key, local_enabled=settings.practice_local_llm_enabled,
         reference=reference,
     )
     if text and text != practice_service.GENERIC_HINT:
