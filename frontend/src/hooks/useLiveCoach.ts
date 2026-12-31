@@ -13,9 +13,10 @@ const CHANGED = 0.003; // fraction of pixels that moved a lot = "new writing"
 const STILL = 0.02; // two glances this alike = the page is not moving (camera noise stays well under this)
 const MAX_WAIT_MS = 6000; // never wait longer than this for a perfectly still page
 const REFRESH_MS = 20000; // re-check an unchanged page this often while still unsolved
-const POLL_MS = 900;
+const POLL_MS = 400;
 const POLL_TIMEOUT_MS = 60000;
-const MAX_W = 1280;
+const LONG_POLL_SEC = 18;
+const MAX_DIM = 1600;
 const MIN_BRIGHTNESS = 18; // reject pitch-dark frames on auto-capture before spending upload bandwidth
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -141,15 +142,26 @@ export function useLiveCoach(
 
     const pollMark = async (attemptId: string) => {
       // Runs detached after the verdict so `busy` is already released and the child can tap Check immediately.
+      // Long-polls (?wait=18&wait_mark=true) so the circle arrives as soon as marking finishes without 3s polling gaps.
       const t1 = Date.now();
+      let failures = 0;
       while (live && attemptRef.current?.attempt_id === attemptId && Date.now() - t1 < 100000) {
-        await sleep(3000);
         let a: Attempt;
-        try { a = await getAttempt(attemptId); } catch { continue; }
+        try {
+          a = await getAttempt(attemptId, { wait: LONG_POLL_SEC, waitMark: true });
+          failures = 0;
+        } catch {
+          failures++;
+          if (failures > 3) break;
+          await sleep(1000);
+          continue;
+        }
         if (mistakeOf(a)) {
           if (live && attemptRef.current?.attempt_id === attemptId) apply(a);
           break;
         }
+        if (a.validation_reason_code === "no_new_work_since_last_capture" || a.latency_ms_breakdown?.mark_done) break;
+        await sleep(500);
       }
     };
 
@@ -157,13 +169,29 @@ export function useLiveCoach(
       let a = first;
       apply(a);
       const t0 = Date.now();
+      let failures = 0;
       while (live && a.status === "processing" && Date.now() - t0 < POLL_TIMEOUT_MS) {
-        await sleep(POLL_MS);
-        a = await getAttempt(a.attempt_id);
+        try {
+          a = await getAttempt(a.attempt_id, { wait: LONG_POLL_SEC });
+          failures = 0;
+        } catch (err) {
+          failures++;
+          if (failures > 2) throw err;
+          await sleep(POLL_MS);
+          continue;
+        }
+        if (a.status === "processing") await sleep(POLL_MS);
       }
       if (live) apply(a);
-      // The circle is drawn a little after the answer is ready, so check for it in the background without blocking Check.
-      if (live && a.status === "complete" && a.error_step_index != null && !mistakeOf(a)) {
+      // The circle is drawn a little after the answer is ready, so wait for it in the background without blocking Check.
+      // Skip carried-forward unchanged attempts (they never trigger new marking).
+      if (
+        live
+        && a.status === "complete"
+        && a.error_step_index != null
+        && a.validation_reason_code !== "no_new_work_since_last_capture"
+        && !mistakeOf(a)
+      ) {
         void pollMark(a.attempt_id);
       }
     };
@@ -204,7 +232,7 @@ export function useLiveCoach(
       const fresh = force.current || changed;
       busy.current = true;
       try {
-        const blob = await captureAttemptImage(video, cv, MAX_W);
+        const blob = await captureAttemptImage(video, cv, MAX_DIM);
         if (!blob) return;
         force.current = false;
         changedAt.current = 0;

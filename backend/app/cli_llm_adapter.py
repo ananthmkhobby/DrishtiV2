@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -165,9 +166,20 @@ async def _run_subprocess(
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=timeout_sec)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
         raise TimeoutError(f"{cmd[0]} CLI timed out after {timeout_sec:.0f}s") from None
+    except BaseException:
+        # Always kill and reap the CLI subprocess on CancelledError or any abort so cancelled
+        # speculative reads never leave orphan `claude`/`codex` processes behind.
+        if proc.returncode is None:
+            proc.kill()
+            try:
+                await proc.wait()
+            except BaseException:
+                pass
+        raise
     return proc.returncode or 0, stdout_b.decode("utf-8", errors="replace"), stderr_b.decode("utf-8", errors="replace")
 
 
@@ -338,6 +350,13 @@ class _CLICompletions:
         want_json = _wants_json(response_format)
         system_prompt, user_prompt, images = _extract_messages(messages or [], want_json=want_json)
         timeout_sec = max(float(timeout or 60.0), 30.0)
+        label = ai_usage.caller_label(depth=2, default=self._provider)
+        img_count = len(images)
+        img_bytes = sum(
+            max(0, (len(b64) * 3) // 4 - (2 if b64.endswith("==") else 1 if b64.endswith("=") else 0))
+            for _, b64 in images
+        )
+        t0 = time.monotonic()
         if self._provider == "claude-cli":
             resp = await _call_claude_cli(
                 model=model,
@@ -359,7 +378,8 @@ class _CLICompletions:
         else:
             raise RuntimeError(f"Unsupported CLI LLM provider: {self._provider}")
 
-        ai_usage.record(self._provider, resp.model, resp)
+        duration_ms = (time.monotonic() - t0) * 1000.0
+        ai_usage.record(label, resp.model, resp, images=img_count, image_bytes=img_bytes, duration_ms=duration_ms)
         return resp
 
 

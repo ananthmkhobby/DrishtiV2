@@ -130,6 +130,7 @@ export interface Attempt {
   counter_question: string | null;
   explanation_outcome: string | null;
   hint_text: string | null;
+  latency_ms_breakdown?: { mark_done?: boolean; [k: string]: unknown } | null;
 }
 
 export interface Progress {
@@ -218,7 +219,13 @@ export function uploadAttempt(stationId: string, image: Blob, fresh = false): Pr
   return request<Attempt>("station", `/practice-stations/${stationId}/attempts`, { method: "POST", body: form });
 }
 
-export const getAttempt = (id: string) => request<Attempt>("station", `/practice-attempts/${id}`);
+export function getAttempt(id: string, opts?: { wait?: number; waitMark?: boolean }): Promise<Attempt> {
+  const qs = new URLSearchParams();
+  if (opts?.wait && opts.wait > 0) qs.set("wait", String(Math.min(20, Math.round(opts.wait))));
+  if (opts?.waitMark) qs.set("wait_mark", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return request<Attempt>("station", `/practice-attempts/${id}${suffix}`);
+}
 
 /** The photo as it was graded, as a blob URL (caller revokes it). The marks on a step are positions on THIS picture. */
 export async function attemptPhotoUrl(id: string): Promise<string> {

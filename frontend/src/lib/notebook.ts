@@ -37,16 +37,20 @@ export function meanBrightness(gray: Uint8Array): number {
 let webpEncodeSupported: boolean | null = null;
 
 /**
- * Capture a frame for live practice grading at max width 1280. Prefers WebP (~3x smaller than JPEG
- * at the same pixel count), verifying `blob.type` because unsupported browsers silently return PNG.
+ * Capture a frame for live practice grading capping the longest side at `maxDim` (default 1600,
+ * so portrait 1080x1920 shrinks to 900x1600 instead of uploading unscaled 1920 px while keeping
+ * short side >= 768 px for full-page vision and crisp line crops). Prefers WebP (~3x smaller than
+ * JPEG at the same pixel count), verifying `blob.type` because unsupported browsers (e.g. iOS Safari)
+ * silently return PNG.
  */
 export async function captureAttemptImage(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
-  maxW = 1280,
+  maxDim = 1600,
 ): Promise<Blob | null> {
   if (!video.videoWidth || !video.videoHeight) return null;
-  const scale = Math.min(1, maxW / video.videoWidth);
+  const longest = Math.max(video.videoWidth, video.videoHeight);
+  const scale = Math.min(1, maxDim / longest);
   canvas.width = Math.round(video.videoWidth * scale);
   canvas.height = Math.round(video.videoHeight * scale);
   const ctx = canvas.getContext("2d");

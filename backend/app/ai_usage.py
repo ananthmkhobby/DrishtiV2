@@ -7,6 +7,7 @@ answered from real numbers, never from a guess. Prices are dollars per million t
 import contextvars
 import logging
 import sys
+import time
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +53,7 @@ class Tracker:
         *,
         images: int = 0,
         image_bytes: int = 0,
+        duration_ms: float = 0.0,
     ) -> None:
         self.calls.append({
             "label": label,
@@ -60,6 +62,7 @@ class Tracker:
             "out": tokens_out,
             "images": images,
             "image_bytes": image_bytes,
+            "ms": round(float(duration_ms or 0.0), 1),
             "usd": price(model, tokens_in, tokens_out),
         })
 
@@ -73,13 +76,14 @@ class Tracker:
         for c in self.calls:
             row = by.setdefault(
                 c["label"],
-                {"calls": 0, "model": c["model"], "in": 0, "out": 0, "images": 0, "image_bytes": 0, "usd": 0.0},
+                {"calls": 0, "model": c["model"], "in": 0, "out": 0, "images": 0, "image_bytes": 0, "ms": 0.0, "usd": 0.0},
             )
             row["calls"] += 1
             row["in"] += c["in"]
             row["out"] += c["out"]
             row["images"] += c.get("images", 0)
             row["image_bytes"] += c.get("image_bytes", 0)
+            row["ms"] += c.get("ms", 0.0)
             row["usd"] += c["usd"]
         rows = sorted(by.items(), key=lambda kv: -kv[1]["usd"])
         return {
@@ -89,7 +93,8 @@ class Tracker:
             "out": sum(c["out"] for c in self.calls),
             "images": sum(c.get("images", 0) for c in self.calls),
             "image_bytes": sum(c.get("image_bytes", 0) for c in self.calls),
-            "by": {k: {**v, "usd": round(v["usd"], 5)} for k, v in rows},
+            "ms": round(sum(c.get("ms", 0.0) for c in self.calls), 1),
+            "by": {k: {**v, "ms": round(v["ms"], 1), "usd": round(v["usd"], 5)} for k, v in rows},
         }
 
 
@@ -127,10 +132,30 @@ def current() -> Tracker | None:
     return _current.get()
 
 
-def record(purpose: str, model: str, resp) -> None:
+def caller_label(depth: int = 2, default: str = "chat") -> str:
+    """Best-effort `module.function` label for the caller that initiated an AI request."""
+    try:
+        f = sys._getframe(depth)
+        label = f"{f.f_globals.get('__name__', '?').replace('app.', '')}.{f.f_code.co_name}"
+        if f.f_code.co_name in _GENERIC and f.f_back is not None:
+            label += f"<{f.f_back.f_code.co_name}"
+        return label
+    except Exception:
+        return default
+
+
+def record(
+    purpose: str,
+    model: str,
+    resp,
+    *,
+    images: int = 0,
+    image_bytes: int = 0,
+    duration_ms: float = 0.0,
+) -> None:
     """
-    Record usage from an explicit call site (such as study_service). Safe no-op when no tracker is
-    active or when install()'s wrapper already recorded this exact response object.
+    Record usage from an explicit call site (such as study_service or cli_llm_adapter). Safe no-op
+    when no tracker is active or when install()'s wrapper already recorded this exact response object.
     """
     try:
         t = _current.get()
@@ -146,6 +171,9 @@ def record(purpose: str, model: str, resp) -> None:
             str(model or getattr(resp, "model", "")),
             int(getattr(u, "prompt_tokens", 0) or 0),
             int(getattr(u, "completion_tokens", 0) or 0),
+            images=images,
+            image_bytes=image_bytes,
+            duration_ms=duration_ms,
         )
     except Exception as exc:  # pragma: no cover
         log.debug("ai_usage: record failed (%s)", exc)
@@ -176,16 +204,15 @@ def install() -> None:
     original = AsyncCompletions.create
 
     async def create(self, *args, **kwargs):
+        t0 = time.monotonic()
         resp = await original(self, *args, **kwargs)
+        duration_ms = (time.monotonic() - t0) * 1000.0
         try:
             t = _current.get()
             u = getattr(resp, "usage", None)
             if t is not None and u is not None:
                 if not t._mark_seen(resp):
-                    f = sys._getframe(1)
-                    label = f"{f.f_globals.get('__name__', '?').replace('app.', '')}.{f.f_code.co_name}"
-                    if f.f_code.co_name in _GENERIC and f.f_back is not None:   # a shared helper: say who asked it
-                        label += f"<{f.f_back.f_code.co_name}"
+                    label = caller_label(depth=2)
                     images, image_bytes = _count_images(kwargs.get("messages"))
                     t.add(
                         label,
@@ -194,6 +221,7 @@ def install() -> None:
                         int(u.completion_tokens or 0),
                         images=images,
                         image_bytes=image_bytes,
+                        duration_ms=duration_ms,
                     )
         except Exception as exc:  # pragma: no cover
             log.debug("ai_usage: could not record a call (%s)", exc)

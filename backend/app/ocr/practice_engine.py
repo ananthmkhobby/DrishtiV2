@@ -168,6 +168,24 @@ def cache_station_rotation(cache_key: str | None, deg: int, image_bgr: np.ndarra
     _rot_cache[key] = (deg, now, is_portrait)
 
 
+def refresh_station_rotation(cache_key: str | None, deg: int, image_bgr: np.ndarray) -> None:
+    """
+    Extend an UNEXPIRED _rot_cache entry after a verified read ONLY when its stored degrees and
+    portrait/landscape shape match the rotation just applied (never revives a stale or mismatched turn,
+    and never touches _orient_cache).
+    """
+    import time
+
+    key = _valid_cache_key(cache_key)
+    if key is None or key not in _rot_cache:
+        return
+    cached_deg, cached_when, cached_portrait = _rot_cache[key]
+    now = time.monotonic()
+    is_portrait = bool(image_bgr.shape[0] > image_bgr.shape[1])
+    if (now - cached_when) < _ROT_TTL and cached_deg == deg and cached_portrait == is_portrait:
+        _rot_cache[key] = (cached_deg, now, cached_portrait)
+
+
 async def _model_rotation(image_bgr: np.ndarray, api_key: str) -> int:
     """Ask a small vision model how far to turn the photo clockwise so the writing reads upright: 0/90/180/270."""
     try:
@@ -854,7 +872,7 @@ whatever the student actually wrote.
 Output ONLY a JSON object of this shape:
 {{
   "steps": [
-    {{"text": "<transcribed step, verbatim>", "bbox": [x1,y1,x2,y2], "confidence": <0-100 int>}}
+    {{"text": "<transcribed step, verbatim>", "bbox": [x1,y1,x2,y2], "confidence": <0-100 int>, "for": "this" | "other"}}
   ],
   "overall_confidence": <0-100 int>,
   "empty_reason": "<"none" if steps were found, otherwise "illegible" | "off_topic" | "blank">",
@@ -886,6 +904,10 @@ uncertainty — don't silently pick whichever reading seems more \
 - The question is given ONLY so you can tell whether the page is about it. It must never influence what you transcribe. Copy every digit, sign and \
 word exactly as the ink shows, even when it is wrong, differs from the question, or you could work out a different answer. A child who wrote \
 "3 + 13 = 26" under the question "3 x 13" wrote exactly that: never turn it into "3 x 13 = 39".
+- Multiple questions on one notebook page: still transcribe every written step verbatim, and set "for" to "this" if the step belongs to THIS \
+question's block of work or "other" if it clearly belongs to an earlier or separate question elsewhere on the page (for example a previously solved \
+problem above or beside the current work). Select strictly by block of work, never by correctness: a miscopied or wrong version of THIS question \
+is STILL "this", and anything uncertain MUST be tagged "this".
 - Never invent steps that aren't actually written on the page.
 - Do not solve the question yourself or add any step the student didn't write.
 - If steps is empty, "empty_reason" MUST explain why, distinguishing three \
@@ -1067,8 +1089,16 @@ async def extract_steps(
 
     raw_steps = data.get("steps") or []
     steps = []
+    dropped_other: list[str] = []
     for s in raw_steps:
         if not isinstance(s, dict) or not s.get("text"):
+            continue
+        text = str(s["text"]).strip()
+        if not text:
+            continue
+        step_for = str(s.get("for") or "this").strip().lower()
+        if step_for == "other":
+            dropped_other.append(text)
             continue
         conf = s.get("confidence", 0)
         try:
@@ -1078,7 +1108,9 @@ async def extract_steps(
         bbox = s.get("bbox")
         if not (isinstance(bbox, list) and len(bbox) == 4):
             bbox = None
-        steps.append({"text": str(s["text"]).strip(), "bbox": bbox, "confidence": round(conf, 3)})
+        steps.append({"text": text, "bbox": bbox, "confidence": round(conf, 3)})
+    if dropped_other:
+        logger.info("Practice step extraction: dropped %d step(s) tagged for another question: %r", len(dropped_other), dropped_other)
 
     overall = data.get("overall_confidence", 0)
     try:
@@ -1087,7 +1119,9 @@ async def extract_steps(
         overall = (sum(s["confidence"] for s in steps) / len(steps)) if steps else 0.0
 
     empty_reason = data.get("empty_reason", "none")
-    if empty_reason not in ("none", "illegible", "off_topic", "blank", "error"):
+    if not steps and dropped_other:
+        empty_reason = "off_topic"
+    elif empty_reason not in ("none", "illegible", "off_topic", "blank", "error"):
         empty_reason = "illegible"  # unrecognized value — fail toward "ask for a recapture", not silence
 
     diagram_context = data.get("diagram_context")
@@ -1465,19 +1499,39 @@ async def blind_page_read(
     return lines
 
 
-async def verify_steps(image_bgr: np.ndarray, extraction: dict, api_key: str, model: str = "gpt-4o") -> dict:
+async def verify_steps(
+    image_bgr: np.ndarray,
+    extraction: dict,
+    api_key: str,
+    model: str = "gpt-4o",
+    *,
+    blind_task: asyncio.Task | None = None,
+    blind_lines: list[str] | None = None,
+) -> dict:
     """
     The first reading is made knowing the question, and a vision model will quietly write the answer it expects ("3 + 13 = 26" read as
     "3 x 13 = 39"). So when the steps hold numbers, the page is read AGAIN with no question and no first reading. The digits and signs of
     the first reading must all appear, in order, in that blind reading. If they do not, the two readings disagree about what the child wrote,
     and nobody is marked on a guess: the step is flagged and the child is asked to rewrite it clearly. Never raises: on any failure the first
     reading stands.
+
+    Optional `blind_task` (a speculative `blind_page_read` launched alongside extraction) or pre-fetched `blind_lines` (e.g. reused by the
+    zoom path on the same image) avoids paying a second serial round-trip while preserving identical retry-on-empty and failure semantics.
     """
     steps = extraction.get("steps") or []
     first = "".join(math_skeleton(s.get("text", "")) for s in steps)
     if not api_key or not any(ch.isdigit() for ch in first):
         return extraction
-    lines = await blind_page_read(image_bgr, api_key, model)
+    if blind_lines is not None:
+        lines: list[str] | None = list(blind_lines)
+    elif blind_task is not None:
+        try:
+            lines = await blind_task
+        except Exception as exc:
+            logger.info("verify_steps: overlapped blind read failed (%s)", exc)
+            lines = None
+    else:
+        lines = await blind_page_read(image_bgr, api_key, model)
     if lines == []:  # an empty answer is a failed read, not a disagreement: ask once more
         lines = await blind_page_read(image_bgr, api_key, model)
     if not lines:  # still nothing: there is no second opinion to compare, so the first reading stands (unverified)
@@ -1902,3 +1956,113 @@ def check_step_transformation(prev_step_text: str, curr_step_text: str) -> dict 
             else f"solution set changed for {var}: {prev_solutions} -> {curr_solutions}"
         ),
     }
+
+
+_BARE_NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_REDUCED_FRAC_RE = re.compile(r"^[+-]?(\d+)\s*/\s*(\d+)$")
+_MATH_FUNC_WORDS = frozenset({"sin", "cos", "tan", "cot", "sec", "csc", "log", "ln", "sqrt", "abs", "exp", "pi"})
+_SHORT_PROSE_WORDS = frozenset({"if", "is", "of", "to", "at", "by", "in", "on", "or", "so", "as", "be", "do", "no", "an", "we"})
+
+
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?:\b|\.))")
+
+
+def _is_final_numeric_literal(raw: str) -> bool:
+    """True for a bare integer/decimal (7, -4.5, 1,000) or a fraction already in lowest terms (3/4, -1/2, NOT 21/3)."""
+    import math
+
+    s = _THOUSANDS_COMMA_RE.sub("", (raw or "").strip())
+    if _BARE_NUMBER_RE.match(s):
+        return True
+    m = _REDUCED_FRAC_RE.match(s)
+    if m:
+        num, den = int(m.group(1)), int(m.group(2))
+        return den > 1 and math.gcd(num, den) == 1
+    return False
+
+
+def is_solved_assignment(step_text: str) -> bool:
+    """
+    True when `step_text` is a final bare variable assignment like `x = 7`, `x = -4.5`, `x = 1,000`,
+    or a lowest-terms fraction `x = 3/4` (NOT an unsimplified calculation like `x = 21/3` or `x = 12 - 5`).
+    Used by Gate D to avoid falsely flagging transitions after a solved answer (`x = 7` -> `x = 4`,
+    quadratic roots `x = 2` -> `x = 3`, or `x = 3/4` -> `2x = 11 - 3`).
+    """
+    if not step_text or step_text.count("=") != 1:
+        return False
+    cleaned = _THOUSANDS_COMMA_RE.sub("", step_text)
+    left_raw, right_raw = (p.strip() for p in cleaned.split("=", 1))
+    parsed = _parse_equation(cleaned)
+    if parsed is None:
+        return False
+    import sympy
+
+    lhs, rhs = parsed
+    if not (isinstance(lhs, sympy.Basic) and isinstance(rhs, sympy.Basic)):
+        return False
+    if isinstance(lhs, sympy.Symbol) and not rhs.free_symbols and _is_final_numeric_literal(right_raw):
+        return True
+    if isinstance(rhs, sympy.Symbol) and not lhs.free_symbols and _is_final_numeric_literal(left_raw):
+        return True
+    return False
+
+
+def _extract_question_equations(question_text: str) -> list[str]:
+    """Extract complete canonical equations from `question_text` with strict term/clause boundaries."""
+    from app.ocr import hybrid_ocr
+
+    norm = hybrid_ocr._normalize_glyphs(question_text)
+    if "=" not in norm:
+        return []
+
+    def _is_prose_word(tok: str) -> bool:
+        stripped = tok.strip("()[]{}.,")
+        if not stripped or not stripped.isalpha():
+            return False
+        low = stripped.lower()
+        if low in _MATH_FUNC_WORDS:
+            return False
+        return low in _SHORT_PROSE_WORDS or len(stripped) >= 3
+
+    eqs: list[str] = []
+    # Split on clause delimiters (: ; ? ! newline) and prose commas (NOT commas inside numbers like 1,000).
+    for clause in re.split(r"[:;?!\n]+|,(?!\d)", norm):
+        if "=" not in clause:
+            continue
+        tokens = clause.strip().split()
+        n = len(tokens)
+        used_eq_indices: set[int] = set()
+        for idx, tok in enumerate(tokens):
+            if "=" not in tok or idx in used_eq_indices:
+                continue
+            lo = idx
+            while lo > 0 and not _is_prose_word(tokens[lo - 1]):
+                lo -= 1
+            hi = idx
+            while hi + 1 < n and not _is_prose_word(tokens[hi + 1]):
+                hi += 1
+            for k in range(lo, hi + 1):
+                if "=" in tokens[k]:
+                    used_eq_indices.add(k)
+            span = " ".join(tokens[lo:hi + 1]).strip().rstrip(".")
+            canon = hybrid_ocr._canonical_math(span).lower()
+            lhs, sep, rhs = canon.partition("=")
+            if sep and lhs and rhs and len(canon) >= 3:
+                eqs.append(canon)
+    return eqs
+
+
+def step_matches_question_equation(step_text: str, question_text: str) -> bool:
+    """
+    True ONLY when `step_text` equals a complete equation extracted from `question_text`
+    (e.g. `3x + 2x = 10` matches `Solve: 3x + 2x = 10`, while fragment `2x = 10` or `x = 1`
+    against `Solve: 5x = 15` does NOT match).
+    """
+    if not step_text or not question_text or "=" not in step_text or "=" not in question_text:
+        return False
+    from app.ocr import hybrid_ocr
+
+    step_c = hybrid_ocr._canonical_math(step_text).lower()
+    if len(step_c) < 3 or "=" not in step_c:
+        return False
+    return step_c in _extract_question_equations(question_text)

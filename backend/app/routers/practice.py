@@ -8,7 +8,7 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, Request, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -129,13 +129,57 @@ async def _run_attempt_background(attempt_id: uuid.UUID, image_bytes: bytes | No
                     await db.commit()
             except Exception:
                 logger.exception("Also failed to mark attempt %s as failed", attempt_id)
+        finally:
+            from app.services import attempt_events
+
+            attempt_events.notify(attempt_id)
+
+
+def _attempt_has_mark(attempt: PracticeAttempt) -> bool:
+    return any(isinstance(s, dict) and s.get("mark") for s in (attempt.recognized_steps or []))
+
+
+def _attempt_wait_done(attempt: PracticeAttempt, wait_mark: bool) -> bool:
+    if attempt.status == "processing":
+        return False
+    if not wait_mark:
+        return True
+    if attempt.error_step_index is None or attempt.validation_reason_code == "no_new_work_since_last_capture":
+        return True
+    if (attempt.latency_ms_breakdown or {}).get("mark_done"):
+        return True
+    return _attempt_has_mark(attempt)
 
 
 @router.get("/practice-attempts/{attempt_id}", response_model=PracticeAttemptResponse)
-async def get_attempt(attempt_id: uuid.UUID, db: DB, p: AttemptAny):
+async def get_attempt(
+    attempt_id: uuid.UUID,
+    db: DB,
+    p: AttemptAny,
+    wait: int = Query(0, ge=0, le=20),
+    wait_mark: bool = Query(False),
+):
+    import time
+
+    from app.services import attempt_events
+
     attempt = await db.get(PracticeAttempt, attempt_id)
     if not attempt:
         raise ACIError("ATTEMPT_NOT_FOUND", "Practice attempt not found", 404)
+    if wait > 0 and not _attempt_wait_done(attempt, wait_mark):
+        deadline = time.monotonic() + float(wait)
+        while not _attempt_wait_done(attempt, wait_mark):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            # Release the DB transaction while sleeping so no connection is held idle and cross-worker
+            # updates on Postgres/SQLite are visible on the next read.
+            await db.rollback()
+            await attempt_events.wait_for_change(attempt_id, min(0.5, remaining))
+            db.expire_all()
+            attempt = await db.get(PracticeAttempt, attempt_id)
+            if not attempt:
+                raise ACIError("ATTEMPT_NOT_FOUND", "Practice attempt not found", 404)
     return PracticeAttemptResponse.from_orm(attempt)
 
 
