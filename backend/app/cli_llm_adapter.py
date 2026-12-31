@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import glob
 import json
 import logging
 import os
@@ -27,6 +28,32 @@ from typing import Any
 from app import ai_usage
 
 logger = logging.getLogger(__name__)
+
+
+def find_cli_binary(name: str) -> str | None:
+    """Locate `claude` or `codex` on PATH or in standard user install dirs (for systemd services)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    candidates = [os.path.join(home, ".local", "bin", name)]
+    # Check newest nvm Node version bin dirs (e.g. ~/.nvm/versions/node/v26.15.1/bin/codex).
+    candidates.extend(sorted(glob.glob(os.path.join(home, ".nvm", "versions", "node", "*", "bin", name)), reverse=True))
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _subprocess_env(binary: str, *, strip_vars: tuple[str, ...]) -> dict[str, str]:
+    env = dict(os.environ)
+    for var in strip_vars:
+        env.pop(var, None)
+    bin_dir = os.path.dirname(os.path.abspath(binary))
+    cur_path = env.get("PATH", "")
+    if bin_dir and bin_dir not in cur_path.split(os.pathsep):
+        env["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
+    return env
 
 _DATA_URL_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
@@ -153,7 +180,7 @@ async def _call_claude_cli(
     want_json: bool,
     timeout_sec: float,
 ) -> Any:
-    binary = shutil.which("claude")
+    binary = find_cli_binary("claude")
     if not binary:
         raise RuntimeError("claude CLI is not installed or not on PATH (required for LLM_PROVIDER=claude-cli)")
 
@@ -190,9 +217,7 @@ async def _call_claude_cli(
     if system_prompt:
         cmd.extend(["--system-prompt", system_prompt])
 
-    env = dict(os.environ)
-    env.pop("ANTHROPIC_API_KEY", None)
-    env.pop("ANTHROPIC_BASE_URL", None)
+    env = _subprocess_env(binary, strip_vars=("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"))
 
     with tempfile.TemporaryDirectory(prefix="drishti-claude-cli-") as td:
         rc, stdout, stderr = await _run_subprocess(
@@ -242,15 +267,13 @@ async def _call_codex_cli(
     want_json: bool,
     timeout_sec: float,
 ) -> Any:
-    binary = shutil.which("codex")
+    binary = find_cli_binary("codex")
     if not binary:
         raise RuntimeError("codex CLI is not installed or not on PATH (required for LLM_PROVIDER=codex-cli)")
 
     full_prompt = f"{system_prompt}\n\n{user_prompt}".strip() if system_prompt else user_prompt
 
-    env = dict(os.environ)
-    env.pop("OPENAI_API_KEY", None)
-    env.pop("OPENAI_BASE_URL", None)
+    env = _subprocess_env(binary, strip_vars=("OPENAI_API_KEY", "OPENAI_BASE_URL"))
 
     with tempfile.TemporaryDirectory(prefix="drishti-codex-cli-") as td:
         img_paths: list[str] = []

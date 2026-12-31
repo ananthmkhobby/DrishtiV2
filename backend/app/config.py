@@ -233,7 +233,6 @@ _VALID_LLM_PROVIDERS = {"openai", "ollama", "gemini", "custom", "claude-cli", "c
 
 def validate_runtime_settings(settings: Settings) -> None:
     """Refuse to boot with invalid LLM provider config or unsafe non-dev/test auth config."""
-    import shutil
     from urllib.parse import urlparse
 
     provider = (settings.llm_provider or "openai").strip().lower()
@@ -248,8 +247,10 @@ def validate_runtime_settings(settings: Settings) -> None:
             raise RuntimeError(
                 f"Unsafe configuration: LLM_BASE_URL cannot be set when LLM_PROVIDER={provider}"
             )
+        from app.cli_llm_adapter import find_cli_binary
+
         binary = "claude" if provider == "claude-cli" else "codex"
-        if settings.is_development and not shutil.which(binary):
+        if settings.is_development and not find_cli_binary(binary):
             raise RuntimeError(
                 f"Unsafe configuration: `{binary}` CLI not found on PATH for LLM_PROVIDER={provider}"
             )
