@@ -270,6 +270,8 @@ async def grade_local_answer(station_id: uuid.UUID, body: LocalAnswer, db: DB, p
     if not station or station.active_question_id != body.question_id:
         raise ACIError("QUESTION_CHANGED", "The question changed. Scan your page again.", 409)
     question = await _active_question(db, station)
+    child_id = station.child_id
+    question_id = question.id
     answer = body.answer.strip()
     correct, value = local_grading.check_answer(question, answer)
     # Camera retries can outlive a tab and OCR formatting can vary between frames.
@@ -278,6 +280,7 @@ async def grade_local_answer(station_id: uuid.UUID, body: LocalAnswer, db: DB, p
     attempt_id = uuid.uuid5(station_id, key)
     steps = [{"text": answer}]
     prior = await db.get(PracticeAttempt, attempt_id)
+    inserted = False
     if prior is None:
         if question.id in (await family._solved(db, [station_id])).get(station_id, set()):
             raise ACIError("ALREADY_SOLVED", "You already finished this question.", 409)
@@ -293,6 +296,7 @@ async def grade_local_answer(station_id: uuid.UUID, body: LocalAnswer, db: DB, p
         ))
         try:
             await db.commit()
+            inserted = True
         except IntegrityError:
             await db.rollback()
             prior = await db.get(PracticeAttempt, attempt_id)
@@ -304,12 +308,22 @@ async def grade_local_answer(station_id: uuid.UUID, body: LocalAnswer, db: DB, p
         or (not body.automatic and prior.recognized_steps != steps)
     ):
         raise ACIError("SUBMISSION_CHANGED", "Scan again to submit a new answer.", 409)
+    progress = await family._progress_view(db, station)
+    if inserted and correct and child_id:
+        try:  # the long-term record is an extra: grading never fails because of it
+            from app.services import learning_record
+
+            await learning_record.sync_question(db, child_id, station_id, question_id)
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            logger.info("learning record not updated: %s", exc)
     return {
         "correct": correct,
         "message": (
             "Your final answer is correct!" if correct else "Check your calculation and try again."
         ),
-        "progress": await family._progress_view(db, station),
+        "progress": progress,
     }
 
 

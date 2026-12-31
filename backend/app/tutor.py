@@ -77,7 +77,7 @@ def _grounded(sentence: str, written: str) -> bool:
 
 def is_help_attempt(a: PracticeAttempt) -> bool:
     """An earlier try that needed guidance: a wrong answer, "I don't know", or a tap on Help. A page seen again unchanged does not count twice."""
-    if a.validation_reason_code == CARRIED:
+    if a.validation_reason_code in (CARRIED, "local_final_answer"):
         return False
     if a.validation_reason_code in HELP_REASONS:
         return a.input_type == "text" or "gate_d_ms" in (a.latency_ms_breakdown or {})

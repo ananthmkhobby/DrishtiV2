@@ -3,6 +3,7 @@
 import re
 from fractions import Fraction
 
+from app import exam_answer
 from app.exceptions import ACIError
 from app.models.practice_question import PracticeQuestion
 
@@ -21,6 +22,8 @@ def _value(text: str) -> Fraction | None:
 
 
 def _key(question: PracticeQuestion) -> tuple[str | None, Fraction] | None:
+    if not exam_answer.trusted(question.final_answer):
+        return None
     text = str((question.final_answer or {}).get("text", "")).strip().replace("−", "-")
     match = _KEY.fullmatch(text)
     if not match:

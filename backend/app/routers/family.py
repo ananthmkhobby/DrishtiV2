@@ -987,6 +987,8 @@ async def station_explain(station_id: uuid.UUID, body: ExplainIn, db: DB, p: Sta
     "I don't understand": the answer explained again, simpler each time (up to 4 times). Only for a question whose answer has
     already been shown, so the guardian's rule about when answers appear still holds.
     """
+    if settings.local_homework_scan:
+        raise ACIError("SCAN_ONLY", "AI explanations are turned off in local mode.", 409)
     from app import answer_keys
 
     st = await db.get(PracticeStation, station_id)
@@ -1049,6 +1051,8 @@ async def station_help(station_id: uuid.UUID, db: DB, p: StationAny, body: HelpI
     "Help me" (a tap or a spoken word): guided help for the open question, built on whatever the child last wrote, one round nearer the
     answer each time. The fifth time that help is needed the answer is handed over and the question is marked for revision.
     """
+    if settings.local_homework_scan:
+        raise ACIError("SCAN_ONLY", "Guided help is turned off in local mode.", 409)
     from app import tutor
     from app.schemas.practice import PracticeAttemptResponse
 
