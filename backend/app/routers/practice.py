@@ -275,8 +275,8 @@ async def grade_local_answer(station_id: uuid.UUID, body: LocalAnswer, db: DB, p
     answer = body.answer.strip()
     correct, value = local_grading.check_answer(question, answer)
     # Camera retries can outlive a tab and OCR formatting can vary between frames.
-    # Count each distinct numeric value once per question in automatic mode.
-    key = f"auto:{question.id}:{value}" if body.automatic else str(body.submission_id)
+    # Count each distinct numeric value and verdict once per question in automatic mode.
+    key = f"auto:{question.id}:{value}:{correct}" if body.automatic else str(body.submission_id)
     attempt_id = uuid.uuid5(station_id, key)
     steps = [{"text": answer}]
     prior = await db.get(PracticeAttempt, attempt_id)

@@ -39,9 +39,14 @@ export function useCamera(
     const ticket = generation.current;
     setState("starting");
     let stream: MediaStream | null = null;
+    const drop = (s: MediaStream | null) => {
+      release(s);
+      if (s && streamRef.current === s) streamRef.current = null;
+    };
     try {
       if (sample) {
         stream = sampleNotebookStream();
+        streamRef.current = stream;
       } else {
         if (!navigator.mediaDevices?.getUserMedia) {
           stop();
@@ -62,43 +67,44 @@ export function useCamera(
           release(stream);
           return;
         }
+        // Register before enumerating devices so stop() or unmount releases the camera immediately.
+        streamRef.current = stream;
         // Still the wrong side? Look for a camera whose label names the side we want.
         if (targetSide === "user" && stream.getVideoTracks()[0]?.getSettings().facingMode === "environment") {
           const devices = await navigator.mediaDevices.enumerateDevices();
           if (ticket !== generation.current) {
-            release(stream);
+            drop(stream);
             return;
           }
           const front = devices.find((d) => d.kind === "videoinput" && /front|user|selfie|facetime/i.test(d.label));
           if (front) {
-            release(stream);
+            drop(stream);
             stream = null;
             stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: front.deviceId }, ...size }, audio: false });
             if (ticket !== generation.current) {
               release(stream);
               return;
             }
+            streamRef.current = stream;
           }
         }
       }
       const video = videoRef.current;
       if (ticket !== generation.current || !video) {
-        release(stream);
+        drop(stream);
         if (ticket === generation.current) stop();
         return;
       }
-      streamRef.current = stream;
       video.srcObject = stream;
       await video.play().catch(() => undefined);
       if (ticket !== generation.current) {
-        release(stream);
-        if (streamRef.current === stream) streamRef.current = null;
+        drop(stream);
         if (video.srcObject === stream) video.srcObject = null;
         return;
       }
       setState("ready");
     } catch (e) {
-      release(stream);
+      drop(stream);
       if (ticket !== generation.current) return;
       stop();
       setState(e instanceof DOMException && e.name === "NotAllowedError" ? "denied" : "unavailable");

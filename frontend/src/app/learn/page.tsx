@@ -202,7 +202,7 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
     }
   }, [display]);
   useEffect(() => {
-    if (!castView) { claimedFor.current = ""; return; }
+    if (!standOn || !castView) { claimedFor.current = ""; return; }
     const onMsg = (e: MessageEvent) => {
       if (e.origin !== window.location.origin || e.source !== castFrame.current?.contentWindow) return;
       const m = e.data as { type?: string; code?: string };
@@ -212,7 +212,7 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
     };
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
-  }, [castView, display]);
+  }, [standOn, castView, display]);
   const openCamFull = () => { setCamFull(true); void document.documentElement.requestFullscreen?.().catch(() => undefined); };
   const closeCamFull = () => { setCamFull(false); if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined); };
   useEffect(() => {
@@ -304,26 +304,30 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
             <button onClick={flip} aria-label={side === "user" ? "Switch to the back camera" : "Switch to the front camera"}
               className="absolute top-3 left-3 z-10 rounded-full bg-ink/75 px-4 py-2 text-sm font-semibold text-white backdrop-blur active:opacity-80">🔄 Flip camera</button>
           )}
-          {standLayout && started && !camFull && (
+          {standOn && started && !camFull && (
             <button onClick={enterCast} aria-label="Open cast view for a mirrored TV"
               className="absolute bottom-3 left-3 z-10 rounded-full bg-ink/75 px-4 py-2 text-sm font-semibold text-white backdrop-blur active:opacity-80">📺 Cast view</button>
           )}
-          {castView && (
+          {standOn && castView && (
             <div className="fixed inset-0 z-[60] bg-black">
               <iframe ref={castFrame} src="/tv?embed=1" title="Big screen view" className="h-full w-full border-0" />
               <button onClick={leaveCast} aria-label="Leave cast view"
                 className="absolute right-3 bottom-3 rounded-full bg-white/15 px-4 py-2 text-sm font-semibold text-white/80 backdrop-blur active:opacity-80">✕ Leave cast view</button>
             </div>
           )}
-          {camFull && standLayout && started && <div className="absolute inset-x-3 bottom-3">{standBar}</div>}
+          {camFull && standOn && started && <div className="absolute inset-x-3 bottom-3">{standBar}</div>}
           {state !== "ready" && <CameraProblem state={state} onRetry={retry} onSample={startSample} />}
         </div>
-        {standLayout && started && standBar}
+        {standOn && started && standBar}
       </div>
 
       {showRead && <ReadPanel steps={reading} frameUrl={frameUrl} looking={looking} onClose={() => setShowRead(false)} />}
       <div className={`flex flex-col gap-3 ${standLayout ? "min-h-[45vh] shrink-0" : "min-h-0 flex-[2]"}`}>
-        {standLayout && !started ? (
+        {stand && !progress ? (
+          <section className="flex min-h-0 flex-1 items-center justify-center rounded-3xl bg-card p-5 text-lg text-muted ring-1 ring-line">
+            Getting your question…
+          </section>
+        ) : standOn && !started ? (
           <StandSetup onStart={() => { setStarted(true); voice.speak("Ready. I will read the first question."); }} onExit={onExit}
             screen={{ claimed: display.status.claimed, connected: display.status.connected, error: display.error, onClaim: display.claim, onCastTv: canPresent ? castToTv : undefined, castTvState, nearby: display.nearby, elsewhere: display.elsewhere, onLookAgain: display.lookAgain, onCast: enterCast, onPick: display.claimNearby }}
             health={{ camera: state === "ready", mic: !listener.supported ? "unsupported" : listener.error === "denied" ? "denied" : "ok", wake: wake.supported ? (wake.active ? "on" : "off") : "unsupported" }} />

@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 
 from app import answer_keys, tutor
 from app.config import get_settings
+from app.database import _get_session_factory
 from app.models.child import Child
 from app.models.learner import ChildTopicState, LearningEvent
 from app.models.practice_attempt import PracticeAttempt
@@ -288,6 +289,39 @@ async def test_automatic_reads_count_distinct_values_once_even_after_restart(
     assert await _attempt_count(db, station.id, question.id) == 3
 
 
+async def test_automatic_read_succeeds_after_answer_key_is_corrected(
+    client, db, grading_station
+):
+    station, question = grading_station
+    url = f"/v1/practice-stations/{station.id}/grade"
+    question.final_answer = {"text": "71"}
+    await db.commit()
+
+    first = await client.post(url, json={**_body(question.id, "70"), "automatic": True})
+    assert first.status_code == 200
+    assert first.json()["correct"] is False
+    assert first.json()["progress"]["done"] is False
+    assert first.json()["progress"]["tries"] == 1
+
+    question.final_answer = {"text": "70"}
+    await db.commit()
+
+    second = await client.post(url, json={**_body(question.id, "70"), "automatic": True})
+    assert second.status_code == 200
+    assert second.json()["correct"] is True
+    assert second.json()["progress"]["question_done"] is True
+    assert second.json()["progress"]["done"] is True
+    assert second.json()["progress"]["tries"] == 2
+
+    # Repeating the now-accepted automatic answer stays idempotent.
+    repeat = await client.post(url, json={**_body(question.id, "70"), "automatic": True})
+    assert repeat.status_code == 200
+    assert repeat.json()["correct"] is True
+    assert repeat.json()["progress"]["done"] is True
+    assert repeat.json()["progress"]["tries"] == 2
+    assert await _attempt_count(db, station.id, question.id) == 2
+
+
 async def _attach_child(db, station):
     session = await db.get(Session, station.session_id)
     teacher = Teacher(id=session.teacher_id, name="Parent")
@@ -342,18 +376,20 @@ async def test_correct_grade_syncs_learning_record_once(client, db, grading_stat
     assert replay.status_code == 200 and replay.json()["correct"] is True
     assert calls == 1
 
-    events = (
-        await db.execute(
-            select(LearningEvent).where(
-                LearningEvent.child_id == child.id, LearningEvent.source == learning_record.SOURCE
+    async with _get_session_factory()() as fresh:
+        events = (
+            await fresh.execute(
+                select(LearningEvent).where(
+                    LearningEvent.child_id == child.id,
+                    LearningEvent.source == learning_record.SOURCE,
+                )
             )
-        )
-    ).scalars().all()
-    assert len(events) == 1 and events[0].correct is True
-    state = (
-        await db.execute(select(ChildTopicState).where(ChildTopicState.child_id == child.id))
-    ).scalars().one()
-    assert state.n == 1
+        ).scalars().all()
+        assert len(events) == 1 and events[0].correct is True
+        state = (
+            await fresh.execute(select(ChildTopicState).where(ChildTopicState.child_id == child.id))
+        ).scalars().one()
+        assert state.n == 1
 
 
 async def test_correct_grade_skips_learning_record_without_child(
@@ -379,9 +415,11 @@ async def test_learning_record_sync_failure_still_returns_200_and_keeps_attempt(
 ):
     station, question = grading_station
     station_id, question_id = station.id, question.id
-    await _attach_child(db, station)
+    child_id = (await _attach_child(db, station)).id
+    real_sync = learning_record.sync_question
 
-    async def boom(*args, **kwargs):
+    async def boom(sync_db, cid, sid, qid):
+        assert await real_sync(sync_db, cid, sid, qid) == 1
         raise RuntimeError("learning record down")
 
     monkeypatch.setattr(learning_record, "sync_question", boom)
@@ -393,7 +431,29 @@ async def test_learning_record_sync_failure_still_returns_200_and_keeps_attempt(
     payload = response.json()
     assert payload["correct"] is True
     assert payload["progress"]["solved"] == 1 and payload["progress"]["done"] is True
-    assert await _attempt_count(db, station_id, question_id) == 1
+    # Check the request session so a missing rollback leaves the flushed sync visible.
+    leaked_events = (
+        await db.execute(
+            select(LearningEvent).where(
+                LearningEvent.child_id == child_id, LearningEvent.source == learning_record.SOURCE
+            )
+        )
+    ).scalars().all()
+    leaked_states = (
+        await db.execute(select(ChildTopicState).where(ChildTopicState.child_id == child_id))
+    ).scalars().all()
+    assert leaked_events == [] and leaked_states == []
+    async with _get_session_factory()() as fresh:
+        assert await _attempt_count(fresh, station_id, question_id) == 1
+        persisted_events = (
+            await fresh.execute(
+                select(LearningEvent).where(
+                    LearningEvent.child_id == child_id,
+                    LearningEvent.source == learning_record.SOURCE,
+                )
+            )
+        ).scalars().all()
+        assert persisted_events == []
 
 
 async def test_offline_wrong_answers_do_not_count_as_tutor_help_rounds(
