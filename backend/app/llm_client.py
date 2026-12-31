@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 _OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 _GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+CLI_LLM_PROVIDERS = frozenset({"claude-cli", "codex-cli"})
 
 # WeakKeyDictionary keyed by AbstractEventLoop -> {(client_cls, api_key, base_url): client}
 _loop_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[type, str, str], Any]] = (
@@ -72,6 +73,13 @@ def effective_chat_api_key(settings: Settings | None = None, *, base_url: str | 
 
     if is_openai_base_url(resolved_url) and provider == "openai":
         return llm_key or getattr(s, "openai_api_key", "") or ""
+    if provider in CLI_LLM_PROVIDERS:
+        if not (s.is_development or s.is_test):
+            return ""
+        # Only return the local CLI marker when no explicit external base_url was forced.
+        if base_url is None and not (getattr(s, "llm_base_url", "") or "").strip():
+            return "cli-local"
+        return ""
     # Non-OpenAI providers must declare explicit models so weak defaults never slip through.
     if provider != "openai" and not (
         (getattr(s, "llm_vision_model", "") or "").strip()
@@ -86,14 +94,19 @@ def effective_chat_api_key(settings: Settings | None = None, *, base_url: str | 
 def resolve_chat_model(default_model: str, *, vision: bool = False, settings: Settings | None = None) -> str:
     """
     Return the model id for a chat/vision call. For OpenAI (default) this returns default_model
-    unchanged unless an explicit override is set. For non-OpenAI providers, requires an explicit
-    LLM_VISION_MODEL or LLM_TEXT_MODEL so uncalibrated defaults are never used by accident.
+    unchanged unless an explicit override is set. For local CLI subscription providers, defaults
+    to "sonnet" (claude-cli) or the CLI's own default model (codex-cli) unless overridden. For
+    other non-OpenAI providers, requires explicit LLM_VISION_MODEL / LLM_TEXT_MODEL.
     """
     s = settings if settings is not None else get_settings()
     provider = (getattr(s, "llm_provider", "openai") or "openai").strip().lower()
     override = ((getattr(s, "llm_vision_model", "") if vision else getattr(s, "llm_text_model", "")) or "").strip()
     if provider == "openai":
         return override or default_model
+    if provider == "claude-cli":
+        return override or "sonnet"
+    if provider == "codex-cli":
+        return override
     if not override:
         need = "LLM_VISION_MODEL" if vision else "LLM_TEXT_MODEL"
         raise RuntimeError(f"{need} must be set explicitly when LLM_PROVIDER={provider}")
@@ -128,9 +141,17 @@ def get_chat_client(api_key: str = "", *, base_url: str | None = None, settings:
     """
     Pooled AsyncOpenAI client for chat/vision completions (honors LLM_PROVIDER/LLM_BASE_URL).
     Key selection is governed by the resolved base URL: OPENAI_API_KEY is NEVER sent to any
-    host other than api.openai.com.
+    host other than api.openai.com. Local dev CLI providers (`claude-cli`, `codex-cli`) return
+    a subprocess-backed adapter and are strictly blocked outside development/test environments.
     """
     s = settings if settings is not None else get_settings()
+    provider = (getattr(s, "llm_provider", "openai") or "openai").strip().lower()
+    if provider in CLI_LLM_PROVIDERS and base_url is None and not (getattr(s, "llm_base_url", "") or "").strip():
+        if not (s.is_development or s.is_test):
+            raise RuntimeError(f"LLM_PROVIDER={provider} is for local dev/test only and cannot run in {s.environment}")
+        from app.cli_llm_adapter import CLILLMClient
+
+        return CLILLMClient(provider)
     resolved_url = _chat_base_url(s) if base_url is None else base_url
     if is_openai_base_url(resolved_url):
         resolved_key = api_key or effective_chat_api_key(s, base_url=resolved_url)
@@ -150,10 +171,11 @@ def get_openai_client(api_key: str = "", *, settings: Settings | None = None) ->
     never accidentally sent to OpenAI moderation/Whisper/TTS.
     """
     s = settings if settings is not None else get_settings()
+    provider = (getattr(s, "llm_provider", "openai") or "openai").strip().lower()
     openai_key = getattr(s, "openai_api_key", "") or ""
     if openai_key:
         resolved_key = openai_key
-    elif is_openai_base_url(_chat_base_url(s)):
+    elif provider == "openai" and is_openai_base_url(_chat_base_url(s)):
         resolved_key = api_key or ""
     else:
         resolved_key = ""

@@ -72,7 +72,12 @@ async def is_safe(texts: list[str], api_key: str) -> bool:
     # when openai_api_key is unset AND we are on an OpenAI URL (not a switched non-OpenAI key).
     if settings.openai_api_key:
         mod_key = settings.openai_api_key
-    elif llm_client.is_openai_base_url(llm_client._chat_base_url(settings)) and api_key and api_key != (settings.llm_api_key or ""):
+    elif (
+        (settings.llm_provider or "openai").strip().lower() == "openai"
+        and llm_client.is_openai_base_url(llm_client._chat_base_url(settings))
+        and api_key
+        and api_key != (settings.llm_api_key or "")
+    ):
         mod_key = api_key
     else:
         mod_key = ""

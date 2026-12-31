@@ -228,16 +228,31 @@ def get_settings() -> Settings:
 
 
 _INSECURE_JWT_SECRETS = {"change-me-before-production", "test-secret-key-do-not-use-in-production"}
-_VALID_LLM_PROVIDERS = {"openai", "ollama", "gemini", "custom"}
+_VALID_LLM_PROVIDERS = {"openai", "ollama", "gemini", "custom", "claude-cli", "codex-cli"}
 
 
 def validate_runtime_settings(settings: Settings) -> None:
     """Refuse to boot with invalid LLM provider config or unsafe non-dev/test auth config."""
+    import shutil
     from urllib.parse import urlparse
 
     provider = (settings.llm_provider or "openai").strip().lower()
     if provider not in _VALID_LLM_PROVIDERS:
         raise RuntimeError(f"Unsafe configuration: LLM_PROVIDER must be one of {sorted(_VALID_LLM_PROVIDERS)}")
+    if provider in {"claude-cli", "codex-cli"}:
+        if not (settings.is_development or settings.is_test):
+            raise RuntimeError(
+                f"Unsafe configuration: LLM_PROVIDER={provider} is for local development/test only"
+            )
+        if settings.llm_base_url.strip():
+            raise RuntimeError(
+                f"Unsafe configuration: LLM_BASE_URL cannot be set when LLM_PROVIDER={provider}"
+            )
+        binary = "claude" if provider == "claude-cli" else "codex"
+        if settings.is_development and not shutil.which(binary):
+            raise RuntimeError(
+                f"Unsafe configuration: `{binary}` CLI not found on PATH for LLM_PROVIDER={provider}"
+            )
     if provider == "custom" and not settings.llm_base_url.strip():
         raise RuntimeError("Unsafe configuration: LLM_BASE_URL must be set when LLM_PROVIDER=custom")
     if provider == "gemini" and not settings.llm_api_key.strip():
