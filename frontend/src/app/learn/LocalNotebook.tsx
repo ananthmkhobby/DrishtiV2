@@ -43,7 +43,7 @@ function NotebookQuestion({
   // Consume the request once, so a later question change from polling can't restart the camera.
   useEffect(() => remember(undefined), [remember]);
   const [resume] = useState(() => automatic && !!priorAnswer && !finished && !document.hidden);
-  const { videoRef, state, retry, stop } = useCamera(resume);
+  const { videoRef, state, retry, stop } = useCamera({ autoStart: resume, facing: "environment" });
   const live = state === "ready";
   const autoRequest = useRef<AbortController | null>(null);
   const [status, setStatus] = useState("");

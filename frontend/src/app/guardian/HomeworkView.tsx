@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { addConcept, importHomework, readHomeworkPhoto, type Child, type GuardianHomework, type PageScan } from "@/lib/api";
+import { addConcept, addJeePilot, importHomework, readHomeworkPhoto, type Child, type GuardianHomework, type PageScan } from "@/lib/api";
 import { Badge, Button, Empty, Field, Icon, PageHeader, Progressbar, SectionTitle, Segmented, dueInfo, inputCls } from "./ui";
 import type { Family, Notify } from "./shared";
 
@@ -21,8 +21,8 @@ function samplePhoto(): Promise<File> {
   return new Promise((res) => c.toBlob((b) => res(new File([b!], "worksheet.png", { type: "image/png" })), "image/png"));
 }
 
-export function HomeworkView({ family, initialCompose, notify, refresh }: { family: Family; initialCompose: "homework" | "concept"; notify: Notify; refresh: () => void }) {
-  const [compose, setCompose] = useState<"homework" | "concept">(initialCompose);
+export function HomeworkView({ family, initialCompose, notify, refresh }: { family: Family; initialCompose: "homework" | "concept" | "jee"; notify: Notify; refresh: () => void }) {
+  const [compose, setCompose] = useState<"homework" | "concept" | "jee">(initialCompose);
   const [filter, setFilter] = useState("all");
   const [state, setState] = useState<"all" | "active" | "done">("all");
 
@@ -39,12 +39,12 @@ export function HomeworkView({ family, initialCompose, notify, refresh }: { fami
       <section className="pro-card overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-[#fafbfe] px-5 py-3.5">
           <Segmented label="What to add" value={compose} onChange={setCompose}
-            options={[{ id: "homework", label: "Forward homework" }, { id: "concept", label: "Teach a concept" }]} />
+            options={[{ id: "homework", label: "Forward homework" }, { id: "concept", label: "Teach a concept" }, { id: "jee", label: "JEE pilot" }]} />
         </div>
         <div className="p-5">
-          {compose === "homework"
-            ? <AddHomework kids={family.children} notify={notify} onAdded={refresh} />
-            : <AddConcept kids={family.children} notify={notify} onAdded={refresh} />}
+          {compose === "homework" ? <AddHomework kids={family.children} notify={notify} onAdded={refresh} />
+            : compose === "concept" ? <AddConcept kids={family.children} notify={notify} onAdded={refresh} />
+            : <AddJeePilot kids={family.children} notify={notify} onAdded={refresh} />}
         </div>
       </section>
 
@@ -163,7 +163,7 @@ function AddHomework({ kids, notify, onAdded }: { kids: Child[]; notify: Notify;
           <input type="file" accept="image/jpeg,image/png,.pdf,.txt,application/pdf,text/plain" className="sr-only" onChange={(e) => { void pick(e.target.files?.[0] ?? null); e.target.value = ""; }} />
         </label>
         <div className="space-y-2">
-          <Field label="Or paste the message" hint="For example a forwarded WhatsApp message. You can fix any words before adding.">
+          <Field label="Or paste the message" hint="A forwarded WhatsApp message, or just a line like “Maths: chapter 5 fractions” or “Science: exercise 3 A, questions 1 to 5”. With the textbook uploaded under Books, Drishti finds the chapter and takes the questions from it.">
             <textarea value={text} onChange={(e) => setText(e.target.value)} rows={scan ? 9 : 6} placeholder="Maths homework, page 12. Due tomorrow…" className={`${inputCls} h-auto py-3 leading-relaxed`} />
           </Field>
         </div>
@@ -255,5 +255,39 @@ function AddConcept({ kids, notify, onAdded }: { kids: Child[]; notify: Notify; 
         <Button disabled={busy || !topic.trim() || !subject.trim()} icon="spark">{busy ? "Writing the lesson…" : "Create lesson"}</Button>
       </div>
     </form>
+  );
+}
+
+const PILOT_SUBJECTS = [["maths", "Maths"], ["physics", "Physics"], ["chemistry", "Chemistry"]] as const;
+
+/** Adds the 30-question JEE pilot set (ten each of Maths, Physics and Chemistry) so a student can try exam-level questions on the tablet or a phone stand. */
+function AddJeePilot({ kids, notify, onAdded }: { kids: Child[]; notify: Notify; onAdded: () => void }) {
+  const [kid, setKid] = useState(kids[0]?.id ?? "");
+  const [subjects, setSubjects] = useState<string[]>(["maths", "physics", "chemistry"]);
+  const [busy, setBusy] = useState(false);
+  const toggle = (id: string) => setSubjects((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  async function add() {
+    setBusy(true);
+    try {
+      const r = await addJeePilot(kid, subjects);
+      notify(`Added ${r.added.map((a) => a.title.replace("JEE pilot: ", "")).join(", ")}. It's on the tablet now.`);
+      onAdded();
+    } catch (e) { notify(e instanceof Error ? e.message : "That didn't work.", "wrong"); } finally { setBusy(false); }
+  }
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-muted">Ten original JEE-Main-style questions for each subject, with worked solutions. It is a small pilot to see how well Drishti reads handwritten working and marks it at this level, not a full question bank.</p>
+      {kids.length > 1 && (
+        <label className="block"><span className="mb-1 block text-sm font-semibold">For</span>
+          <select value={kid} onChange={(e) => setKid(e.target.value)} className={inputCls}>{kids.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+      )}
+      <div className="flex flex-wrap gap-2" role="group" aria-label="Subjects">
+        {PILOT_SUBJECTS.map(([id, label]) => (
+          <button type="button" key={id} aria-pressed={subjects.includes(id)} onClick={() => toggle(id)}
+            className={`h-10 rounded-full px-4 text-sm font-semibold ring-1 ${subjects.includes(id) ? "bg-ink text-white ring-ink" : "bg-white text-muted ring-line"}`}>{label} · 10</button>
+        ))}
+      </div>
+      <Button onClick={add} disabled={busy || !kid || subjects.length === 0} icon="plus">{busy ? "Adding…" : `Add ${subjects.length * 10} questions`}</Button>
+    </div>
   );
 }

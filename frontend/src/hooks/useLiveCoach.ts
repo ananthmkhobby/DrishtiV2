@@ -2,11 +2,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCamera } from "@/hooks/useCamera";
 import {
-  ApiError, getAttempt, getProgress, nextQuestion, skipExplanation, uploadAttempt, type Attempt, type Progress,
+  ApiError, askHelp as requestHelp, getAttempt, getProgress, nextQuestion, skipExplanation, uploadAttempt, type Attempt, type MistakeMark, type Progress,
 } from "@/lib/api";
 import { frameDiff, thumbnail } from "@/lib/notebook";
-import { IDLE, isGuidance, noteFor, stepViews, toCoach, type Coach, type StepView } from "@/lib/coach";
+import { IDLE, isGuidance, mistakeOf, noteFor, stepViews, toCoach, type Coach, type StepView } from "@/lib/coach";
 
+const MIN_GAP_MS = 10000; // never upload a photo more often than this, unless the child asks ("check")
 const LOOK_EVERY_MS = 2500; // how often we glance at the camera
 const CHANGED = 0.003; // fraction of pixels that moved a lot = "new writing"
 const STILL = 0.02; // two glances this alike = the page is not moving (camera noise stays well under this)
@@ -30,22 +31,37 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * The live loop: glance at the camera, upload only when the page changed,
  * poll the grader, and turn the result into prompter state.
  */
-export function useLiveCoach(stationId: string, practising: boolean) {
+export function useLiveCoach(
+  stationId: string,
+  opts: {
+    practising: boolean;
+    started?: boolean;
+    facing?: "environment" | "user";
+    stand?: boolean;
+    manual?: boolean;
+    hold?: boolean;
+  },
+) {
+  const { practising, started = true, facing = "environment", stand, manual, hold: holdOpt } = opts;
+  const refreshMs = stand ? Infinity : REFRESH_MS;   // on a stand the page sits there for minutes: look again only when it changes or the child says "check"
   // The guidance only changes when a new real answer arrives; looking, notes and the live reading sit beside it.
   const [coach, setCoach] = useState<Coach>(IDLE);
+  const [mistake, setMistake] = useState<{ attemptId: string; mark: MistakeMark } | null>(null);
   const [looking, setLooking] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [reading, setReading] = useState<StepView[]>([]);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
-  // Wait for the server's mode before requesting a camera or scheduling any uploads.
-  const automatic = practising && progress?.local_homework_scan === false && !progress.done;
-  const camera = useCamera(automatic);
+  // Wait for the server's mode before requesting a camera; start before `started` so StandSetup shows camera health.
+  const cameraOn = practising && progress?.local_homework_scan === false && !progress.done;
+  const camera = useCamera({ facing, autoStart: cameraOn });
   const { videoRef } = camera;
-  const cameraReady = automatic && camera.state === "ready";
+  const cameraReady = cameraOn && started && camera.state === "ready";
   const [error, setError] = useState<string | null>(null);
   const [authLost, setAuthLost] = useState(false);
 
+  const manualRef = useRef(!!manual);
+  useEffect(() => { manualRef.current = !!manual; }, [manual]);
   const attemptRef = useRef<Attempt | null>(null);
   const questionIdRef = useRef<string | null>(null);
   const lastThumb = useRef<Uint8Array | null>(null);
@@ -53,20 +69,27 @@ export function useLiveCoach(stationId: string, practising: boolean) {
   const changedAt = useRef(0); // when the page first differed from what we last sent
   const lastSentAt = useRef(0);
   const busy = useRef(false);
+  // While Drishti is talking (or a result is on screen being read), the child is listening, not writing: do not look at the page.
+  const hold = useRef(false);
+  const rebase = useRef(false); // when the hold ends, forget how the page looked before it: only a change made AFTER it counts
+  useEffect(() => { hold.current = !!holdOpt; if (holdOpt) rebase.current = true; }, [holdOpt]);
+  const emptyReads = useRef(0); // consecutive looks that read nothing: the page is not readable, so stop re-sending it at every flicker
   const force = useRef(false);
   const canvas = useRef<HTMLCanvasElement | null>(null);
 
   const apply = useCallback((a: Attempt | null) => {
     attemptRef.current = a;
     if (!a) { // new question: start clean
-      setCoach(IDLE); setNote(null); setReading([]); setLooking(false);
+      setCoach(IDLE); setNote(null); setReading([]); setLooking(false); setMistake(null);
       return;
     }
     if (a.status === "processing") { setLooking(true); return; }
     setLooking(false);
     const lines = stepViews(a);
+    emptyReads.current = lines.length ? 0 : emptyReads.current + 1;
     if (lines.length) setReading(lines);
     const next = toCoach(a);
+    setMistake(mistakeOf(a));
     if (isGuidance(next)) {
       setNote(null);
       // a hint the child already got stays on screen while they work, until the answer really changes
@@ -131,26 +154,41 @@ export function useLiveCoach(stationId: string, practising: boolean) {
         a = await getAttempt(a.attempt_id);
       }
       if (live) apply(a);
+      // The circle is drawn a little after the answer is ready (it takes several AI looks), so a mistake without one yet is checked again
+      // for a while, and the circle is added to the screen (and the big screen) when it arrives.
+      if (live && a.status === "complete" && a.error_step_index != null && !mistakeOf(a)) {
+        const t1 = Date.now();
+        while (live && attemptRef.current?.attempt_id === a.attempt_id && Date.now() - t1 < 100000) {
+          await sleep(3000);
+          try { a = await getAttempt(a.attempt_id); } catch { continue; }
+          if (mistakeOf(a)) { if (live && attemptRef.current?.attempt_id === a.attempt_id) apply(a); break; }
+        }
+      }
     };
 
     const look = async () => {
       const video = videoRef.current;
       const cv = canvas.current;
-      if (!video || !cv || busy.current || document.hidden || !questionIdRef.current) return;
+      if (!video || !cv || busy.current || (hold.current && !force.current) || document.hidden || !questionIdRef.current) return;   // an explicit Check always goes through, even while Drishti is speaking
+      if (manualRef.current && !force.current) return;   // manual mode: only look when the child taps Check or says "check"
       if (attemptRef.current?.student_state === "solved" && !force.current) return;
 
       const thumb = thumbnail(video, cv);
       if (!thumb) return;
+      if (rebase.current) { rebase.current = false; lastThumb.current = thumb; prevGlance.current = thumb; changedAt.current = 0; return; }
       // wait until the page is still (a moving hand is not "finished writing"), but never more than MAX_WAIT_MS
       const still = !!prevGlance.current && frameDiff(thumb, prevGlance.current) <= STILL;
       prevGlance.current = thumb;
-      const stale = Date.now() - lastSentAt.current > REFRESH_MS;
-      const changed = !lastThumb.current || frameDiff(thumb, lastThumb.current) > CHANGED;
+      const stale = Date.now() - lastSentAt.current > refreshMs;
+      const needed = CHANGED * 2 ** Math.min(emptyReads.current, 4); // after each empty read, a bigger change is needed to try again
+      const changed = !lastThumb.current || frameDiff(thumb, lastThumb.current) > needed;
       if (changed && !changedAt.current) changedAt.current = Date.now();
       if (!changed) changedAt.current = 0;
       const waited = changedAt.current > 0 && Date.now() - changedAt.current > MAX_WAIT_MS;
       if (!force.current && !stale && !(changed && (still || waited))) return;
 
+      if (!force.current && Date.now() - lastSentAt.current < MIN_GAP_MS) return;
+      const fresh = force.current || changed;
       busy.current = true;
       try {
         const blob = await jpeg(video, cv);
@@ -161,7 +199,7 @@ export function useLiveCoach(stationId: string, practising: boolean) {
         lastSentAt.current = Date.now();
         setLooking(true);
         setFrameUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(blob); });
-        await settle(await uploadAttempt(stationId, blob));
+        await settle(await uploadAttempt(stationId, blob, fresh));
         setError(null);
       } catch (e) {
         if (live) { setLooking(false); fail(e); }
@@ -175,7 +213,7 @@ export function useLiveCoach(stationId: string, practising: boolean) {
       live = false;
       clearInterval(id);
     };
-  }, [cameraReady, stationId, videoRef, apply, fail]);
+  }, [cameraReady, stationId, videoRef, apply, fail, refreshMs]);
 
   /** Student is done thinking about the counter-question and wants the hint. */
   const askHint = useCallback(async () => {
@@ -187,6 +225,15 @@ export function useLiveCoach(stationId: string, practising: boolean) {
       fail(e);
     }
   }, [apply, fail]);
+
+  /** "Help me": guided help on what is written so far (or on the question, if nothing is). Each ask is one round nearer the answer. */
+  const askHelp = useCallback(async (said?: string) => {
+    try {
+      apply(await requestHelp(stationId, said));
+    } catch (e) {
+      fail(e);
+    }
+  }, [stationId, apply, fail]);
 
   /** Move to the next unsolved question (after solving one, or to skip a hard one). */
   const goNext = useCallback(async () => {
@@ -202,5 +249,5 @@ export function useLiveCoach(stationId: string, practising: boolean) {
     force.current = true;
   }, []);
 
-  return { camera, coach, looking, note, reading, frameUrl, progress, applyProgress, error, authLost, askHint, checkNow, goNext };
+  return { camera, coach, mistake, looking, note, reading, frameUrl, progress, applyProgress, error, authLost, askHint, askHelp, checkNow, goNext };
 }

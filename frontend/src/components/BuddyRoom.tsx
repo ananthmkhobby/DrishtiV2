@@ -4,6 +4,7 @@ import { ApiError, buddyChat, buddyMaterial, type BuddyMode, type BuddyMsg, type
 import { Buddy, type Mood } from "@/components/Buddy";
 import { useListen, useSpeech } from "@/hooks/useVoice";
 import { setMuted } from "@/lib/sound";
+import { setMuteButtonHidden } from "./MuteButton";
 import { parseCommand, type VoiceCommand } from "@/lib/voiceCommands";
 
 const TABS: { id: BuddyMode | "homework"; label: string; icon: string }[] = [
@@ -52,6 +53,8 @@ export function newBuddySession(): BuddySession {
 export function BuddyRoom({ child, session, onHomework, onExit, onLocked }: {
   child: Child; session: BuddySession; onHomework: (tab?: "todo" | "history") => void; onExit: () => void; onLocked: () => void;
 }) {
+  // The room has its own sound button in the top bar, so the global one steps aside (see MuteButton).
+  useEffect(() => { setMuteButtonHidden(true); return () => setMuteButtonHidden(false); }, []);
   const back = session.hasSeed() ? undefined : session.load(session.mode()); // coming back from homework: carry on where the child was
   const [mode, setMode] = useState<BuddyMode>(session.mode());
   const [msgs, setMsgs] = useState<BuddyMsg[]>(back?.msgs ?? []);
@@ -189,15 +192,16 @@ export function BuddyRoom({ child, session, onHomework, onExit, onLocked }: {
 
   return (
     <main className="kid-sky relative flex h-full flex-col overflow-hidden">
-      <header className="flex items-center gap-3 px-4 py-3">
-        <nav className="kid-glass flex flex-1 gap-1 rounded-full p-1" aria-label="What shall we do?">
+      <header className="flex flex-wrap items-center gap-2 px-3 py-3 sm:flex-nowrap sm:gap-3 sm:px-4">
+        <nav className="kid-glass order-2 flex min-w-0 basis-full gap-1 sm:order-none sm:basis-0 sm:flex-1 overflow-x-auto rounded-full p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="What shall we do?">
           {TABS.map((t) => (
             <button key={t.id} onClick={() => tab(t.id)} aria-current={t.id === mode}
-              className={`flex-1 whitespace-nowrap rounded-full px-2 py-2 text-base font-semibold transition active:scale-95 sm:text-lg ${t.id === mode ? "bg-white text-[#1d1f4e]" : "text-white/80"}`}>
+              className={`flex-1 shrink-0 whitespace-nowrap rounded-full px-3 py-2 text-base font-semibold transition active:scale-95 sm:text-lg ${t.id === mode ? "bg-white text-[#1d1f4e]" : "text-white/80"}`}>
               <span aria-hidden>{t.icon}</span> {t.label}
             </button>
           ))}
         </nav>
+        <div className="order-1 ml-auto flex items-center gap-2 sm:order-none sm:ml-0 sm:gap-3">
         {listen.supported && (
           <button onClick={() => { armed.current = !handsFree; setHandsFree(!handsFree); if (handsFree) listen.stop(); }} aria-pressed={handsFree}
             aria-label="Hands-free talking" title="Hands-free: I listen after every answer"
@@ -210,13 +214,14 @@ export function BuddyRoom({ child, session, onHomework, onExit, onLocked }: {
             {voice.enabled ? "🔊" : "🔇"}
           </button>
         )}
-        <button onClick={() => { voice.stop(); onExit(); }} className="kid-glass rounded-full px-4 py-2 text-base">Bye {child.name.split(" ")[0]}</button>
+        <button onClick={() => { voice.stop(); onExit(); }} className="kid-glass shrink-0 rounded-full px-4 py-2 text-base">Bye<span className="hidden sm:inline"> {child.name.split(" ")[0]}</span></button>
+        </div>
       </header>
 
-      <section className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6">
-        <div className="w-[min(52vw,34vh)] min-w-40"><Buddy mood={mood} talking={talking} /></div>
+      <section className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 sm:gap-4 sm:px-6">
+        <div className="w-[min(52vw,28vh)] min-w-28"><Buddy mood={mood} talking={talking} /></div>
         {said && <p className="buddy-pop max-w-xl rounded-2xl bg-white/15 px-4 py-2 text-lg text-white/80">{said}</p>}
-        <div key={reply} className="buddy-pop kid-glass kid-scroll max-h-[30vh] w-full max-w-2xl overflow-y-auto rounded-3xl px-6 py-4 text-center text-2xl leading-snug" aria-live="polite">
+        <div key={reply} className="buddy-pop kid-glass kid-scroll max-h-[34vh] w-full max-w-2xl overflow-y-auto rounded-3xl px-4 py-3 text-center text-xl leading-snug sm:px-6 sm:py-4 sm:text-2xl" aria-live="polite">
           {busy && !reply ? <span className="text-white/60">…</span> : reply}
         </div>
         {mode === "learn" && !material && (
@@ -253,9 +258,9 @@ export function BuddyRoom({ child, session, onHomework, onExit, onLocked }: {
               {listen.transcribing ? "⏳" : "🎤"}
             </button>
           )}
-          <input value={text} onChange={(e) => setText(e.target.value)} maxLength={300} placeholder={listen.listening ? "I'm listening…" : listen.transcribing ? "Got it…" : "Say something to your buddy"}
+          <input value={text} onChange={(e) => setText(e.target.value)} maxLength={300} placeholder={listen.listening ? "I'm listening…" : listen.transcribing ? "Got it…" : "Ask me…"}
             className="h-12 min-w-0 flex-1 bg-transparent px-3 text-xl text-white placeholder:text-white/50 focus:outline-none" />
-          <button disabled={busy || !text.trim()} className="h-12 shrink-0 rounded-full bg-[#ffd34d] px-6 text-lg font-bold text-[#3a2600] disabled:opacity-40">Send</button>
+          <button disabled={busy || !text.trim()} className="h-12 shrink-0 rounded-full bg-[#ffd34d] px-5 text-lg font-bold text-[#3a2600] disabled:opacity-40">Send</button>
         </form>
       </footer>
       {showRead && (

@@ -24,6 +24,7 @@ from app.dependencies import (
 )
 from app.exceptions import ACIError
 from app.models.child import Child
+from app.models.device import Device
 from app.models.misconception import Misconception
 from app.models.practice_attempt import PracticeAttempt
 from app.models.practice_attempt_summary import PracticeAttemptSummary
@@ -31,12 +32,12 @@ from app.models.practice_question import PracticeQuestion
 from app.models.practice_station import PracticeStation
 from app.models.session import Session
 from app.models.teacher import Teacher
-from app import demo
+from app import demo, jee_pilot
 from app.config import Settings, get_settings
 from app.data.coach_cards import card_for
-from app.homework_text import guess_meta, pdf_text, split_questions
+from app.homework_text import guess_meta, non_homework_reason, pdf_text, split_questions
 from app.school_note import parse_note, task_title
-from app.services import local_grading, practice_service
+from app.services import local_grading, personalise, practice_service
 from app.services.misconception_library import parse_grade
 from app.uploads import read_limited
 from app.security import (
@@ -58,6 +59,11 @@ class ChildIn(BaseModel):
     reward_minutes: int | None = Field(default=None, ge=0, le=240)
     reward_label: str | None = Field(default=None, max_length=80)
     answer_after_tries: int | None = Field(default=None, ge=1, le=10)
+    interests: list[str] | None = Field(default=None, max_length=10)
+    city: str | None = Field(default=None, max_length=40)
+    area: str | None = Field(default=None, max_length=40)
+    school_code: str | None = Field(default=None, max_length=20)  # "" clears it
+    multiplayer_ok: bool | None = None
 
 
 class ChildPatch(BaseModel):
@@ -69,6 +75,11 @@ class ChildPatch(BaseModel):
     reward_minutes: int | None = Field(default=None, ge=0, le=240)  # 0 turns the reward off
     reward_label: str | None = Field(default=None, max_length=80)
     answer_after_tries: int | None = Field(default=None, ge=0, le=10)  # 0 = never show the answer
+    interests: list[str] | None = Field(default=None, max_length=10)
+    city: str | None = Field(default=None, max_length=40)
+    area: str | None = Field(default=None, max_length=40)
+    school_code: str | None = Field(default=None, max_length=20)  # "" clears it
+    multiplayer_ok: bool | None = None
 
 
 class ChildOut(BaseModel):
@@ -82,6 +93,11 @@ class ChildOut(BaseModel):
     reward_minutes: int | None = None
     reward_label: str | None = None
     answer_after_tries: int | None = None
+    interests: list[str] = []
+    city: str | None = None
+    area: str | None = None
+    school_code: str | None = None
+    multiplayer_ok: bool = False
 
 
 class QuestionIn(BaseModel):
@@ -101,6 +117,11 @@ class HomeworkIn(BaseModel):
     grade: str | None = Field(default=None, max_length=50)
     due_on: date | None = None
     questions: list[QuestionIn] = Field(min_length=1, max_length=50)
+
+
+class JeePilotIn(BaseModel):
+    child_id: uuid.UUID | None = None  # none = every child in the family
+    subjects: list[Literal["maths", "physics", "chemistry"]] = Field(default_factory=lambda: ["maths", "physics", "chemistry"], min_length=1, max_length=3)
 
 
 class ConceptIn(BaseModel):
@@ -133,7 +154,29 @@ class StartOut(BaseModel):
 def _child_out(c: Child) -> ChildOut:
     return ChildOut(id=c.id, name=c.name, grade=c.grade, avatar=c.avatar, has_pin=bool(c.pin_hash), age=c.age, school=c.school,
                     reward_minutes=c.reward_minutes or None, reward_label=c.reward_label,
-                    answer_after_tries=c.answer_after_tries)
+                    answer_after_tries=c.answer_after_tries, interests=list(c.interests or []), city=c.city, area=c.area,
+                    school_code=c.school_code, multiplayer_ok=bool(c.multiplayer_ok))
+
+
+def _apply_profile(c: Child, body) -> None:
+    """Validate and store the profile fields a parent sent. Anything that isn't allowed is a clear 422, nothing is half saved."""
+    try:
+        if body.interests is not None:
+            c.interests = personalise.clean_interests(body.interests)
+        if body.city is not None:
+            c.city = personalise.clean_place(body.city, "City")
+        if body.area is not None:
+            c.area = personalise.clean_place(body.area, "Area")
+        if body.school_code is not None:
+            c.school_code = personalise.clean_school_code(body.school_code)
+    except personalise.ProfileError as exc:
+        raise ACIError("BAD_PROFILE", str(exc), 422) from exc
+    if body.multiplayer_ok is not None:
+        if body.multiplayer_ok and not c.school_code:
+            raise ACIError("SCHOOL_CODE_NEEDED", "Add the school code first, so your child only appears to classmates.", 422)
+        c.multiplayer_ok = body.multiplayer_ok
+    if not c.school_code:
+        c.multiplayer_ok = False  # no school, no classmates
 
 
 async def _child_for(db, child_id: uuid.UUID, p: Principal) -> Child:
@@ -228,6 +271,65 @@ async def create_link_code(db: DB, tid: CurrentGuardian):
     return LinkCodeOut(code=code, expires_at=expires.isoformat())
 
 
+class DeviceOut(BaseModel):
+    id: uuid.UUID
+    label: str
+    description: str | None
+    created_at: str
+    last_seen_at: str | None
+
+
+class DeviceRename(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+
+
+def _device_out(d: Device) -> DeviceOut:
+    return DeviceOut(id=d.id, label=d.label, description=d.description, created_at=_utc(d.created_at).isoformat(),
+                     last_seen_at=_utc(d.last_seen_at).isoformat() if d.last_seen_at else None)
+
+
+async def _own_device(db, tid: uuid.UUID, device_id: uuid.UUID) -> Device:
+    d = await db.get(Device, device_id)
+    if d is None or d.family_id != tid or d.revoked_at is not None:
+        raise ACIError("DEVICE_NOT_FOUND", "That tablet was not found.", 404)
+    return d
+
+
+@router.get("/family/devices", response_model=list[DeviceOut])
+async def list_devices(db: DB, tid: CurrentGuardian):
+    """The tablets and phones linked to this family, newest first. Removing one cuts it off at once."""
+    rows = (await db.execute(select(Device).where(Device.family_id == tid, Device.revoked_at.is_(None)).order_by(Device.created_at.desc()))).scalars().all()
+    return [_device_out(d) for d in rows]
+
+
+@router.patch("/family/devices/{device_id}", response_model=DeviceOut)
+async def rename_device(device_id: uuid.UUID, body: DeviceRename, db: DB, tid: CurrentGuardian):
+    d = await _own_device(db, tid, device_id)
+    d.label = body.label.strip()
+    await db.commit()
+    return _device_out(d)
+
+
+@router.delete("/family/devices/{device_id}", status_code=204)
+async def remove_device(device_id: uuid.UUID, db: DB, tid: CurrentGuardian):
+    d = await _own_device(db, tid, device_id)
+    d.revoked_at = datetime.now(timezone.utc)
+    await db.commit()
+
+
+@router.post("/family/devices/sign-out-all", status_code=204)
+async def sign_out_all_devices(db: DB, tid: CurrentGuardian):
+    """Every tablet token issued so far stops working, including tablets linked before devices were listed. Tablets link again with a new code."""
+    guardian = await db.get(Teacher, tid)
+    if guardian is None:
+        raise ACIError("ACCOUNT_NOT_FOUND", "Account not found", 404)
+    now = datetime.now(timezone.utc)
+    guardian.devices_valid_after = now
+    for d in (await db.execute(select(Device).where(Device.family_id == tid, Device.revoked_at.is_(None)))).scalars().all():
+        d.revoked_at = now
+    await db.commit()
+
+
 @router.post("/children", status_code=201, response_model=ChildOut)
 async def add_child(body: ChildIn, db: DB, tid: CurrentGuardian):
     c = Child(
@@ -235,6 +337,7 @@ async def add_child(body: ChildIn, db: DB, tid: CurrentGuardian):
         pin_hash=hash_password(body.pin) if body.pin else None,
         reward_minutes=body.reward_minutes or None, reward_label=(body.reward_label or "").strip() or None,
     )
+    _apply_profile(c, body)
     db.add(c)
     await db.commit()
     return _child_out(c)
@@ -257,6 +360,7 @@ async def update_child(child_id: uuid.UUID, body: ChildPatch, db: DB, p: AnyPrin
         c.pin_hash = None
     elif body.pin:
         c.pin_hash = hash_password(body.pin)
+    _apply_profile(c, body)
     await db.commit()
     return _child_out(c)
 
@@ -351,6 +455,20 @@ async def _scan_photo(data: bytes, settings: Settings, subject: str | None = Non
         raise ACIError("PHOTO_FAILED", "I couldn't read that photo. Try again with more light, or paste the text.", 502) from exc
 
 
+@router.post("/homework/jee-pilot", status_code=201)
+async def add_jee_pilot(body: JeePilotIn, db: DB, p: AnyPrincipal, tid: CurrentGuardian):
+    """Add the JEE pilot set (ten questions each of Maths, Physics and Chemistry) as homework, to try a student on exam-level questions."""
+    if body.child_id:
+        await _child_for(db, body.child_id, p)
+    out = []
+    for subject in dict.fromkeys(body.subjects):
+        hw = HomeworkIn(child_id=body.child_id, title=jee_pilot.TITLES[subject], subject=subject.capitalize(), grade="JEE",
+                        questions=[QuestionIn(**q) for q in jee_pilot.PILOT[subject]])
+        s = await _create_homework(db, tid, hw)
+        out.append({"homework_id": str(s.id), "title": s.title, "questions": len(hw.questions)})
+    return {"added": out}
+
+
 @router.post("/homework/read")
 async def read_homework_photo(
     p: AnyPrincipal, _: CurrentGuardian, settings: Settings = Depends(get_settings),
@@ -415,6 +533,8 @@ async def import_homework(
                 "title": "; ".join(task_title(t) for t in note.tasks), "subject": note.tasks[0].subject,
                 "due_on": (due_on or guess_meta(raw)[2]).isoformat() if (due_on or guess_meta(raw)[2]) else None,
                 "questions": len(built.homework_ids), "found": built.lines}
+    if (why := non_homework_reason(raw)):
+        raise ACIError("NOT_HOMEWORK", why, 400)
     questions = split_questions(raw)
     if not questions:
         raise ACIError("NO_QUESTIONS", "I couldn't find any questions in that. Try pasting the text.", 400)
@@ -526,36 +646,75 @@ async def _child_attempts(db, child_id: uuid.UUID) -> list[PracticeAttempt]:
     )).scalars().all())
 
 
-def _finished(attempts: list[PracticeAttempt]) -> list[tuple[datetime, str]]:
-    """One (when, path) per question the child finished. How they got there:
-    alone (no mistakes) / self_fixed (mistakes, no hint) / after_hint / answer_shown."""
+MIN_EVIDENCE = 8          # questions in a week before we say anything firm about independence
+TREND_WEEKS = 4
+
+
+def _help_rounds(prior: list[PracticeAttempt]) -> int:
+    """How many times help was given on the way to finishing (a guided round or a graded hint). A page seen again with no new work is not help."""
+    from app.tutor import CARRIED
+    return sum(1 for x in prior if 1 <= (x.hint_level or 0) <= 4 and x.validation_reason_code != CARRIED)
+
+
+def _finished(attempts: list[PracticeAttempt]) -> list[tuple[datetime, str, int, tuple]]:
+    """One (when, path, help rounds, (station, question)) per question the child finished. How they got there:
+    alone (no mistakes) / self_fixed (mistakes, no hint) / after_hint / answer_shown. A question the tutor handed the answer over for
+    ("revision") counts as answer_shown straight away, whether or not the answer has been opened yet."""
     groups: dict[tuple, list[PracticeAttempt]] = defaultdict(list)
     for a in attempts:
         groups[(a.station_id, a.question_id)].append(a)
     out = []
-    for g in groups.values():
+    for key, g in groups.items():
         prior: list[PracticeAttempt] = []
         for a in g:
-            if a.student_state == "revealed":
-                out.append((_utc(a.created_at), "answer_shown"))
+            if a.student_state in ("revealed", "revision"):
+                out.append((_utc(a.created_at), "answer_shown", _help_rounds(prior), key))
                 break
             if a.student_state == "solved":
                 hinted = any((x.hint_level or 0) >= 1 for x in prior)
                 mistakes = any(x.student_state in _MISTAKE_STATES for x in prior)
-                out.append((_utc(a.created_at), "after_hint" if hinted else "self_fixed" if mistakes else "alone"))
+                out.append((_utc(a.created_at), "after_hint" if hinted else "self_fixed" if mistakes else "alone", _help_rounds(prior), key))
                 break
             prior.append(a)
     return out
 
 
-def _tally(finished: list[tuple[datetime, str]], lo: datetime, hi: datetime) -> dict:
+def _tally(finished: list[tuple], lo: datetime, hi: datetime) -> dict:
     counts = {k: 0 for k in PATHS}
-    for when, path in finished:
+    for when, path, *_ in finished:
         if lo <= when < hi:
             counts[path] += 1
     total = sum(counts.values())
     return {**counts, "total": total,
             "independent_pct": round(100 * (counts["alone"] + counts["self_fixed"]) / total) if total else None}
+
+
+def _helps(finished: list[tuple], lo: datetime, hi: datetime) -> int:
+    return sum(h for when, _, h, _k in finished if lo <= when < hi)
+
+
+def _summary(name: str, t: dict, last: dict, helps: int) -> str:
+    """Plain sentences with the numbers behind them: never a score, a rank or a label."""
+    if t["total"] == 0:
+        return f"{name} has not finished a question this week."
+    own = t["alone"] + t["self_fixed"]
+    s = f"This week {name} got {own} of {t['total']} questions on their own"
+    s += f" (last week {last['alone'] + last['self_fixed']} of {last['total']})." if last["total"] else "."
+    bits = []
+    if t["after_hint"]:
+        bits.append(f"a hint was needed on {t['after_hint']}")
+    if t["answer_shown"]:
+        bits.append(f"the answer was shown on {t['answer_shown']}, which {'is' if t['answer_shown'] == 1 else 'are'} marked for revision")
+    if bits:
+        s += " " + bits[0][0].upper() + bits[0][1:] + ("".join(", and " + b if i == len(bits) - 2 else ", " + b for i, b in enumerate(bits[1:])) if len(bits) > 1 else "") + "."
+    if helps:
+        s += f" Drishti gave {helps} help round{'s' if helps != 1 else ''} in all."
+    if t["total"] < MIN_EVIDENCE:
+        s += f" It is early days: this rests on only {t['total']} question{'s' if t['total'] != 1 else ''}, so treat it as a first look."
+    else:
+        s += f" This rests on {t['total']} questions and will keep changing as {name} does more."
+    s += " This counts help from Drishti only; it cannot see help from a person."
+    return s
 
 
 async def _cards(db, codes: list[str]) -> list[dict]:
@@ -566,6 +725,17 @@ async def _cards(db, codes: list[str]) -> list[dict]:
         m = lib.get(code)
         out.append({"code": code, "title": m.title if m else code, "what": m.description if m else "", "ask": ask, "try_at_home": home})
     return out
+
+
+@router.get("/children/{child_id}/learning-record")
+async def learning_record_of(child_id: uuid.UUID, db: DB, p: AnyPrincipal, _: CurrentGuardian):
+    """What this child has covered so far, how secure each topic is, and what is due for a second look. Built from a history that is kept for years."""
+    from app.services import learning_record
+
+    child = await _child_for(db, child_id, p)
+    out = await learning_record.record(db, child.id)
+    await db.commit()
+    return {"child": child.name, **out}
 
 
 @router.get("/children/{child_id}/independence")
@@ -582,6 +752,18 @@ async def independence(child_id: uuid.UUID, db: DB, p: AnyPrincipal, _: CurrentG
     done = _finished(attempts)
     this_week = _tally(done, now - week, now + timedelta(minutes=1))
     last_week = _tally(done, now - 2 * week, now - week)
+    helps = _helps(done, now - week, now + timedelta(minutes=1))
+    name = child.name.split()[0] if child.name else "Your child"
+    trend = []
+    for i in range(TREND_WEEKS - 1, -1, -1):
+        lo, hi = now - (i + 1) * week, (now + timedelta(minutes=1)) if i == 0 else now - i * week
+        t = _tally(done, lo, hi)
+        trend.append({"week_start": lo.date().isoformat(), "total": t["total"], "independent_pct": t["independent_pct"],
+                      "help_per_question": round(_helps(done, lo, hi) / t["total"], 1) if t["total"] else None})
+    shown = sorted((d for d in done if d[1] == "answer_shown"), key=lambda d: d[0], reverse=True)[:5]
+    texts = {q.id: q for q in (await db.execute(select(PracticeQuestion).where(PracticeQuestion.id.in_([d[3][1] for d in shown] or [uuid.uuid4()])))).scalars()}
+    revision = [{"when": d[0].isoformat(), "subject": getattr(texts.get(d[3][1]), "subject", None),
+                 "question": (texts[d[3][1]].text[:120] if d[3][1] in texts else "")} for d in shown]
     # mistakes that keep coming back: distinct questions where the same named misconception showed up, last 14 days
     seen: dict[str, set] = defaultdict(set)
     for a in attempts:
@@ -591,7 +773,9 @@ async def independence(child_id: uuid.UUID, db: DB, p: AnyPrincipal, _: CurrentG
     cards = await _cards(db, top)
     for c in cards:
         c["times"] = len(seen[c["code"]])
-    return {"child": _child_out(child).model_dump(mode="json"), "this_week": this_week, "last_week": last_week, "coach": cards}
+    return {"child": _child_out(child).model_dump(mode="json"), "this_week": this_week, "last_week": last_week, "coach": cards,
+            "help_rounds": helps, "enough_evidence": this_week["total"] >= MIN_EVIDENCE, "min_evidence": MIN_EVIDENCE,
+            "summary": _summary(name, this_week, last_week, helps), "trend": trend, "revision": revision}
 
 
 async def _open_mistake_card(db, child_id: uuid.UUID) -> dict | None:
@@ -793,8 +977,116 @@ async def station_next(station_id: uuid.UUID, db: DB, p: StationAny):
     return await _progress_view(db, st)
 
 
+class ExplainIn(BaseModel):
+    previous: list[str] = Field(default_factory=list, max_length=6)
+
+
+@router.post("/practice-stations/{station_id}/explain")
+async def station_explain(station_id: uuid.UUID, body: ExplainIn, db: DB, p: StationAny, settings: Settings = Depends(get_settings)):
+    """
+    "I don't understand": the answer explained again, simpler each time (up to 4 times). Only for a question whose answer has
+    already been shown, so the guardian's rule about when answers appear still holds.
+    """
+    from app import answer_keys
+
+    st = await db.get(PracticeStation, station_id)
+    q = await db.get(PracticeQuestion, st.active_question_id) if st and st.active_question_id else None
+    if q is None:
+        raise ACIError("NO_QUESTION", "There is no question open", 404)
+    shown = (await db.execute(select(func.count()).select_from(PracticeAttempt).where(
+        PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id, PracticeAttempt.student_state == "revealed"))).scalar_one()
+    if not shown:
+        raise ACIError("ANSWER_LOCKED", "Look at the answer first, then I can explain it.", 403)
+    previous = [t.strip()[:700] for t in body.previous if t.strip()]
+    if len(previous) >= answer_keys.MAX_EXPLANATIONS:
+        raise ACIError("ENOUGH", "Still tricky? Ask your parent or teacher to sit with you on this one.", 409)
+    child = await db.get(Child, st.child_id) if st.child_id else None
+    text = await answer_keys.explain(q, child.grade if child else None, previous, settings.openai_api_key or "")
+    if not text:
+        raise ACIError("EXPLAIN_FAILED", "I couldn't explain it just now. Try once more.", 502)
+    return {"text": text, "level": len(previous) + 1}
+
+
+class AnswerKeysIn(BaseModel):
+    answers: dict[str, str] = Field(min_length=1, max_length=200)   # {"1": "75", "2": "B"}: question number to its official answer
+
+
+@router.put("/family/homework/{session_id}/answer-keys")
+async def set_answer_keys(session_id: uuid.UUID, body: AnswerKeysIn, db: DB, tid: CurrentGuardian):
+    """
+    A parent or teacher enters the OFFICIAL answers (an NTA key, a book's answer page) for a homework, by question number. Those keys are
+    marked verified, so grading uses them as fact and the "please check this" warning goes away. Anything not listed is left as it was.
+    """
+    from app import exam_answer
+
+    sess = await db.get(Session, session_id)
+    if sess is None or sess.teacher_id != tid:
+        raise ACIError("NOT_FOUND", "That homework wasn't found", 404)
+    qs = (await db.execute(select(PracticeQuestion).where(PracticeQuestion.session_id == session_id)
+                           .order_by(PracticeQuestion.position, PracticeQuestion.created_at))).scalars().all()
+    done, skipped = [], []
+    for num, ans in body.answers.items():
+        text = ans.strip()[:300]
+        if not num.isdigit() or not 1 <= int(num) <= len(qs) or not text:
+            skipped.append(num)
+            continue
+        q = qs[int(num) - 1]
+        q.final_answer = {"text": text, "verified": True, "source": "official"}
+        if exam_answer.option_index(text) is None and exam_answer.parse_value(text) is not None and (q.answer_domain or "other") == "other":
+            q.answer_domain = "numeric"
+        done.append(int(num))
+    await db.commit()
+    return {"updated": sorted(done), "skipped": skipped, "questions": len(qs)}
+
+
+class HelpIn(BaseModel):
+    said: str | None = Field(default=None, max_length=600)   # the child's spoken reply, when they answered aloud
+
+
+@router.post("/practice-stations/{station_id}/help")
+async def station_help(station_id: uuid.UUID, db: DB, p: StationAny, body: HelpIn | None = None, settings: Settings = Depends(get_settings)):
+    """
+    "Help me" (a tap or a spoken word): guided help for the open question, built on whatever the child last wrote, one round nearer the
+    answer each time. The fifth time that help is needed the answer is handed over and the question is marked for revision.
+    """
+    from app import tutor
+    from app.schemas.practice import PracticeAttemptResponse
+
+    st = await db.get(PracticeStation, station_id)
+    q = await db.get(PracticeQuestion, st.active_question_id) if st and st.active_question_id else None
+    if q is None:
+        raise ACIError("NO_QUESTION", "There is no question open", 404)
+    prior = list((await db.execute(select(PracticeAttempt).where(
+        PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id).order_by(PracticeAttempt.attempt_no.desc()))).scalars())
+    if any(a.student_state in ("solved", "revealed") for a in prior):
+        raise ACIError("ALREADY_DONE", "This one is already finished.", 409)
+    sess = await db.get(Session, q.session_id)
+    child = await db.get(Child, st.child_id) if st.child_id else None
+    last = next((a for a in prior if a.recognized_steps), None)
+    a = PracticeAttempt(question_id=q.id, session_id=st.session_id, station_id=st.id, attempt_no=(prior[0].attempt_no if prior else 0) + 1,
+                        status="complete", input_type="text", validation_status="incomplete", validation_reason_code="asked_for_help",
+                        student_state="stuck", recognized_steps=last.recognized_steps if last else None)
+    said = (body.said or "").strip() if body else ""
+    round_no = tutor.count_help(prior) + 1
+    if round_no > tutor.MAX_GUIDED and not said:
+        tutor.hand_over(a)
+    else:
+        written = said or " ".join(x.get("text", "") for x in (a.recognized_steps or []))
+        if said:
+            a.validation_reason_code = "spoken_reply"
+            a.recognized_steps = [{"text": said, "bbox": None, "confidence": 1.0}]
+        await tutor.respond(db, a, q, written, round_no, sess.teacher_id if sess else None, (child.grade if child else None) or (sess.grade if sess else None),
+                            list(dict.fromkeys(x.hint_text for x in prior if x.hint_text and x.validation_reason_code != tutor.CARRIED))[:3], settings.openai_api_key or "", still_stuck=not said, spoken=bool(said))
+        if a.student_state == "stuck" and said and round_no > tutor.MAX_GUIDED:
+            tutor.hand_over(a)       # the fifth try, and still not there
+    db.add(a)
+    await db.commit()
+    await db.refresh(a)
+    return PracticeAttemptResponse.from_orm(a, q.text)
+
+
 @router.post("/practice-stations/{station_id}/reveal")
-async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny):
+async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny, settings: Settings = Depends(get_settings)):
     """
     Show the worked answer, only when the guardian allowed it for this child and the child has made enough honest
     tries. It is recorded (and counts as finishing the question) so the guardian's report says the answer was shown.
@@ -805,20 +1097,29 @@ async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny):
     q = await db.get(PracticeQuestion, st.active_question_id) if st.active_question_id else None
     if q is None:
         raise ACIError("NO_QUESTION", "There is no question open", 404)
-    if not after:
+    # After four guided rounds the tutor hands the answer over (student_state "revision"), whatever the guardian's setting: that is
+    # the point of guiding first. The question is then marked for revision, which the guardian sees.
+    handed_over = (await db.execute(select(func.count()).select_from(PracticeAttempt).where(
+        PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id,
+        PracticeAttempt.student_state == "revision"))).scalar_one()
+    if not after and not handed_over:
         raise ACIError("ANSWER_LOCKED", "The answers stay hidden for this one. Try a hint, or skip for now.", 403)
     already = (await db.execute(select(func.count()).select_from(PracticeAttempt).where(
         PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id,
         PracticeAttempt.student_state == "revealed"))).scalar_one()
-    if not already:
+    if not already and not handed_over:
         tries = await _tries(db, st.id, q.id)
         if tries < after:
             raise ACIError("ANSWER_LOCKED", f"Give it {after - tries} more {'tries' if after - tries > 1 else 'try'} first. You can do it!", 403)
         if q.id in (await _solved(db, [st.id])).get(st.id, set()):
             raise ACIError("ALREADY_SOLVED", "You already solved this one!", 409)
+    if not (q.final_answer or {}).get("text"):   # no key yet: the AI works out the best answer, from the textbook where there is one
+        from app import answer_keys
+        sess_row = await db.get(Session, q.session_id)
+        await answer_keys.ensure_key(db, q, sess_row.teacher_id, settings.openai_api_key or "", sess_row.grade)
     text = (q.final_answer or {}).get("text")
     if not text:
-        raise ACIError("NO_ANSWER_KEY", "This homework doesn't come with an answer key.", 404)
+        raise ACIError("NO_ANSWER_KEY", "I couldn't work out the answer to this one. Ask your parent or teacher.", 404)
     if not already:
         n = (await db.execute(select(func.count()).select_from(PracticeAttempt).where(
             PracticeAttempt.station_id == st.id, PracticeAttempt.question_id == q.id))).scalar_one()
@@ -827,4 +1128,9 @@ async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny):
         await db.commit()
     graph = q.expected_solution_graph or []
     steps = [x.get("step") for x in (graph[0].get("steps") if graph else []) if x.get("step")]
-    return {"answer": text, "steps": steps}
+    out = {"answer": text, "steps": steps}
+    from app import answer_keys as _keys
+
+    if _keys.is_unverified(q):
+        out["verified"], out["note"] = False, _keys.UNVERIFIED_NOTE
+    return out

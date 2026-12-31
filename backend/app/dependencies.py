@@ -10,6 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings, Settings
 from app.database import get_db
 from app.exceptions import ACIError
+from datetime import datetime, timedelta, timezone
+
+from app.models.device import Device
 from app.models.practice_attempt import PracticeAttempt
 from app.models.practice_station import PracticeStation
 from app.models.session import Session
@@ -33,6 +36,32 @@ class Principal:
     station_id: uuid.UUID | None = None
     session_id: uuid.UUID | None = None
     dev: bool = False
+
+
+_SEEN_EVERY = timedelta(minutes=10)
+
+
+async def _check_device(db: AsyncSession, parent: Teacher, payload: dict) -> None:
+    """A tablet token works only while the tablet is still registered and not removed, and was not issued before a "sign out all tablets"."""
+    gone = ACIError("DEVICE_REMOVED", "This tablet was removed. Ask a parent for a new link code.", 401)
+    after = parent.devices_valid_after
+    if after is not None:
+        after = after if after.tzinfo else after.replace(tzinfo=timezone.utc)
+        if int(payload.get("iat", 0)) < int(after.timestamp()):
+            raise gone
+    did = payload.get("did")
+    if not did:
+        return                      # linked before devices were registered: valid until it expires or the parent signs out every tablet
+    dev = await db.get(Device, uuid.UUID(did))
+    if dev is None or dev.family_id != parent.id or dev.revoked_at is not None:
+        raise gone
+    now = datetime.now(timezone.utc)
+    seen = dev.last_seen_at
+    if seen is not None and seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+    if seen is None or now - seen > _SEEN_EVERY:
+        dev.last_seen_at = now
+        await db.commit()
 
 
 async def get_principal(
@@ -65,6 +94,8 @@ async def get_principal(
             if role == "device" and parent.phone and not parent.whatsapp_verified_at \
                     and not request.url.path.endswith("/auth/device-status"):
                 raise ACIError("WHATSAPP_REQUIRED", "Send Hi on WhatsApp to finish setting up", 403)
+            if role == "device":
+                await _check_device(db, parent, payload)
             return Principal(kind=role, teacher_id=sub)
         if role == "station":
             return Principal(kind="station", station_id=sub, session_id=uuid.UUID(payload["sid"]))

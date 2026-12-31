@@ -300,3 +300,12 @@ async def test_a_challenge_vanishes_when_the_friendship_ends(client: AsyncClient
     fid = (await client.get(f"{V1}/town/friends", headers=a.G)).json()["children"][0]["friends"][0]["id"]
     assert (await client.delete(f"{V1}/town/friendships/{fid}", headers=a.G)).status_code == 204
     assert (await client.post(f"{V1}/town/{b.cid}/challenge/{cid}/answer", headers=b.D, json={"answers": [1, 2, 3]})).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_the_teacher_voice_is_an_accepted_way_of_speaking(client, db):
+    """The learning page asks for the "teacher" style when reading questions aloud; an unknown style is still refused."""
+    from app.routers.buddy import SpeakIn
+    assert SpeakIn(text="Write the balanced equation.", mood="teacher").mood == "teacher"
+    with pytest.raises(Exception):
+        SpeakIn(text="x", mood="sarcastic")

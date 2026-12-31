@@ -95,11 +95,24 @@ class Settings(BaseSettings):
 
     # Models for reading the page (vision) and judging the steps. Swap in a newer model here after running evals/.
     practice_vision_model: str = "gpt-4o"
-    practice_validate_model: str = "gpt-4o"
+    practice_validate_model: str = "gpt-4.1-mini"
+    # The reads that decide what the child wrote stay on a strong model. gpt-4.1-mini was tried for the blind second reading and for the reads that place
+    # the circle: on clean synthetic pages it matched, but on a real photo (red marker on wood) it disagreed with the first reading more often (two extra
+    # reads) and failed to place the circle, so it is NOT the default there. Change these only after running evals on real photos.
+    practice_verify_model: str = "gpt-4o"
+    practice_aux_vision_model: str = "gpt-4o"
+    # Judging is cheap and mostly text: a small model judges first, and a verdict of "this is a mistake" is re-judged by the stronger model below
+    # before a child is told so, so a false accusation needs both to agree. (On the 24 JEE pages: 12/12 correct work left alone, 12/12 mistakes caught.)
+    practice_validate_confirm_model: str = "gpt-4o"
+    # Model for the tutor's hints (text only, no photo): a hint is a few short sentences, and this model writes them as well at about a sixth of the cost.
+    # Answer keys and grading stay on the stronger models above: a wrong key or verdict is far worse than a plain hint.
+    practice_tutor_model: str = "gpt-4.1-mini"
     # Also send two magnified halves of the page with the full photo. The API shrinks every image to 768 px on its
     # short side, so small handwriting on a whole page loses detail; the halves keep it. Costs about 3x the image
     # tokens of a read. Turn off to save money once evals show it is not needed.
     practice_vision_zoom: bool = True
+    # Circle the exact wrong number or sign on the child's photo (two extra vision calls per mistake; run beside the tutor reply).
+    practice_mark_mistakes: bool = True
     # Read-aloud for the lamp (POST /practice-stations/{id}/speech).
     practice_tts_model: str = "gpt-4o-mini-tts"
     practice_tts_voice: str = "nova"
@@ -130,6 +143,24 @@ class Settings(BaseSettings):
     local_whisper_enabled: bool = True
     local_whisper_url: str = "http://localhost:8080"
 
+    # ── Used by the street (rides, quests, races, duels, market) ported from the ACI project ───────────────
+    redis_url: str = "redis://localhost:6379/0"
+    rate_limit_redis: bool = False  # share rate-limit counters between instances through REDIS_URL
+    display_nearby: bool = True  # let a phone list second screens on its own network (needs trustworthy addresses: see TRUSTED_PROXY_HOPS)
+    trusted_proxy_hops: int = 0  # reverse proxies in front; only then is X-Forwarded-For believed
+    # A tiny in-process cache for reads many children ask for at once (a showdown's team bar, the street fair meter). Off = always exact.
+    ttl_cache: bool = True
+    # Classmates on Neighbourhood Lane (presence only: avatars and positions, never any text).
+    presence_max_room: int = 30
+    presence_tick_sec: float = 0.2
+    presence_idle_sec: int = 120
+    # Privacy: homework photos are deleted after this many days (0 = keep forever). The text of what was read is kept.
+    photo_retention_days: int = 30
+    openai_model_default: str = "gpt-4o"
+    openai_model_mini: str = "gpt-4o-mini"
+    ai_max_retries: int = 3
+    ai_request_timeout_sec: int = 60
+
     # Parent onboarding (QR in the box -> /register -> code on the tablet -> first WhatsApp message).
     # How long the code shown after registering stays valid (the box may sit a while before it is opened).
     registration_code_ttl_hours: int = 72
@@ -153,6 +184,8 @@ class Settings(BaseSettings):
     twilio_webhook_url: str = ""
     # Needed only to download PHOTOS a parent sends (Twilio keeps them behind your account login). Text homework works without it.
     twilio_account_sid: str = ""
+    # The number replies are sent from when we message first (for example "your worksheet is ready"). The sandbox number by default.
+    twilio_whatsapp_from: str = "whatsapp:+14155238886"
 
     @property
     def is_development(self) -> bool:

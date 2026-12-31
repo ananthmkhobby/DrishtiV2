@@ -105,7 +105,7 @@ function Login({ onDone }: { onDone: () => void }) {
 type View = "overview" | "homework" | "books" | "children" | "devices";
 const NAV: { id: View; label: string; icon: string }[] = [
   { id: "overview", label: "Overview", icon: "home" },
-  { id: "homework", label: "Homework", icon: "book" },
+  { id: "homework", label: "Homework", icon: "tasks" },
   { id: "books", label: "Books", icon: "book" },
   { id: "children", label: "Children", icon: "users" },
   { id: "devices", label: "Devices", icon: "tablet" },
@@ -177,7 +177,7 @@ function Dashboard({ onSignOut }: { onSignOut: () => void }) {
         </div>
       </main>
 
-      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-line bg-white/90 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur lg:hidden" aria-label="Main">
+      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-line bg-white/90 px-1 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur lg:hidden" aria-label="Main">
         {NAV.map((n) => (
           <button key={n.id} onClick={() => pick(n.id)} aria-current={view === n.id ? "page" : undefined}
             className={`flex flex-col items-center gap-0.5 rounded-xl py-1.5 text-[11px] font-semibold ${view === n.id ? "text-blue" : "text-muted"}`}>

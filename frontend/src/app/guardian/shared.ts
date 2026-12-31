@@ -14,6 +14,12 @@ export async function loadChild(id: string): Promise<ChildProgress> {
   return { ...p, independence: i };
 }
 
+/** What the overview calls the child's day, to go with the greeting: "Good morning, here is Tara's day" and "Good evening, ... evening". */
+export const dayPart = () => {
+  const h = new Date().getHours();
+  return h >= 17 || h < 5 ? "evening" : "day";
+};
+
 export const greeting = () => {
   const h = new Date().getHours();
   return h < 5 ? "Good night" : h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";

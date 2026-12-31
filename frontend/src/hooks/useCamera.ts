@@ -8,14 +8,24 @@ function release(stream: MediaStream | null) {
   stream?.getTracks().forEach((track) => track.stop());
 }
 
-/** A late permission response must never restart a camera that the child stopped. */
-export function useCamera(autoStart: boolean) {
+/**
+ * Live camera preview: rear camera by default, or front camera for a phone on a stand.
+ * A late permission response must never restart a camera that the child stopped.
+ */
+export function useCamera(
+  { facing = "environment", autoStart = true }: { facing?: "environment" | "user"; autoStart?: boolean } = {},
+) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const generation = useRef(0);
+  const active = useRef(false);
+  const overrideRef = useRef<"environment" | "user" | null>(null);
   const [state, setState] = useState<CameraState>("idle");
+  const [override, setOverride] = useState<"environment" | "user" | null>(null);
+  const side = override ?? facing;
 
   const stop = useCallback(() => {
+    active.current = false;
     generation.current++;
     release(streamRef.current);
     streamRef.current = null;
@@ -23,39 +33,92 @@ export function useCamera(autoStart: boolean) {
     setState("idle");
   }, []);
 
-  const start = useCallback(async (sample: boolean) => {
+  const start = useCallback(async (sample: boolean, targetSide: "environment" | "user") => {
     stop();
+    active.current = true;
     const ticket = generation.current;
     setState("starting");
+    let stream: MediaStream | null = null;
     try {
-      const stream = sample ? sampleNotebookStream() : await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-        audio: false,
-      });
+      if (sample) {
+        stream = sampleNotebookStream();
+      } else {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          stop();
+          setState("unavailable");
+          return;
+        }
+        const size = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+        // "ideal" is only a preference and many phones ignore it and open the rear camera. Ask for the exact side first,
+        // and fall back to the preference only when the device has no such camera (a laptop webcam, say).
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: targetSide }, ...size }, audio: false });
+        } catch (e) {
+          if (ticket !== generation.current) return;
+          if (e instanceof DOMException && e.name === "NotAllowedError") throw e;
+          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: targetSide }, ...size }, audio: false });
+        }
+        if (ticket !== generation.current) {
+          release(stream);
+          return;
+        }
+        // Still the wrong side? Look for a camera whose label names the side we want.
+        if (targetSide === "user" && stream.getVideoTracks()[0]?.getSettings().facingMode === "environment") {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          if (ticket !== generation.current) {
+            release(stream);
+            return;
+          }
+          const front = devices.find((d) => d.kind === "videoinput" && /front|user|selfie|facetime/i.test(d.label));
+          if (front) {
+            release(stream);
+            stream = null;
+            stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: front.deviceId }, ...size }, audio: false });
+            if (ticket !== generation.current) {
+              release(stream);
+              return;
+            }
+          }
+        }
+      }
       const video = videoRef.current;
       if (ticket !== generation.current || !video) {
         release(stream);
+        if (ticket === generation.current) stop();
         return;
       }
       streamRef.current = stream;
       video.srcObject = stream;
-      await video.play();
-      if (ticket === generation.current) setState("ready");
+      await video.play().catch(() => undefined);
+      if (ticket !== generation.current) {
+        release(stream);
+        if (streamRef.current === stream) streamRef.current = null;
+        if (video.srcObject === stream) video.srcObject = null;
+        return;
+      }
+      setState("ready");
     } catch (e) {
+      release(stream);
       if (ticket !== generation.current) return;
       stop();
       setState(e instanceof DOMException && e.name === "NotAllowedError" ? "denied" : "unavailable");
     }
   }, [stop]);
 
-  const retry = useCallback(() => start(false), [start]);
-  const startSample = useCallback(() => start(true), [start]);
+  const retry = useCallback(() => start(false, overrideRef.current ?? facing), [facing, start]);
+  const startSample = useCallback(() => start(true, overrideRef.current ?? facing), [facing, start]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync camera access with the practice mode
-    if (autoStart) void retry();
+    if (autoStart) void start(false, overrideRef.current ?? facing);
     return stop;
-  }, [autoStart, retry, stop]);
+  }, [autoStart, facing, start, stop]);
 
-  return { videoRef, state, retry, startSample, stop };
+  const flip = useCallback(() => {
+    const nextSide = (overrideRef.current ?? facing) === "user" ? "environment" : "user";
+    overrideRef.current = nextSide;
+    setOverride(nextSide);
+    if (active.current) void start(false, nextSide);
+  }, [facing, start]);
+
+  return { videoRef, state, retry, startSample, stop, flip, side };
 }

@@ -66,3 +66,38 @@ def test_forwarded_header_line_is_not_used_as_the_title():
     title, subject, _ = guess_meta("*Message from School :*\n1. 3/4 + 1/8\n2. Solve 2x + 3 = 11")
     assert title == "Maths homework" and subject == "Maths"
     assert guess_meta("Fractions practice, due tomorrow\n1. 1/2 + 1/3\n2. 3/4 - 1/8")[0] == "Fractions practice"
+
+
+NOTICE = """*Message from School :*
+Dear Parent, This is to bring to your notice that your ward ADVIKA KASHYAP, studying in VI, has not attended the regular classes on 11-Dec-2026.
+Regards, LITTLE FLOWER PUBLIC SCHOOL - Bangalore"""
+
+
+def test_an_absence_notice_is_not_homework():
+    from app.homework_text import non_homework_reason
+
+    assert non_homework_reason(NOTICE)
+    assert non_homework_reason("Dear Parent, school fee for Term 2 is due. Regards, Principal")
+
+
+def test_real_homework_is_never_called_a_notice():
+    from app.homework_text import non_homework_reason
+
+    assert non_homework_reason("Maths homework: 1. 24 + 38 = ?\n2. 7 x 8 = ?") is None
+    assert non_homework_reason("Class 6: solve exercise 4 B questions 1 to 5, chapter on fractions") is None
+    assert non_homework_reason("Dear Parent, your ward was absent. Please complete the worksheet on chapter 3.") is None
+
+
+def test_headers_greetings_and_sign_offs_are_not_questions():
+    from app.homework_text import split_questions
+
+    qs = split_questions("*Message from School :*\nDear Parent,\nWrite a paragraph on your favourite festival.\nSolve the sums on page 12.\nRegards, Class Teacher")
+    assert qs == ["Write a paragraph on your favourite festival.", "Solve the sums on page 12."]
+
+
+async def test_the_forward_form_refuses_a_notice(client, db):
+    from tests.test_town import fam
+
+    f = await fam(client, db, "Advik")
+    r = await client.post("/v1/homework/import", headers=f.G, data={"text": NOTICE})
+    assert r.status_code == 400 and r.json()["error"] == "NOT_HOMEWORK", r.text

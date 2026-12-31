@@ -11,7 +11,13 @@ import re
 from dataclasses import dataclass, field
 
 # A subject label is a run of capitals before a colon: "MATHS :", "SOCIAL STUDIES:", "ENGLISH -".
-_LABEL = re.compile(r"(?<![A-Za-z])([A-Z][A-Z &/]{2,24}?)\s*:\s*")
+# Parents also type them in lower case ("Maths: chapter 5"), so well-known subject names are accepted in any case.
+_SUBJECT_WORDS = (r"maths?|mathematics|science|english|hindi|kannada|tamil|telugu|sanskrit|biology|physics|chemistry|social studies|social science|sst|evs|"
+                  r"computers?|computer science|history|geography|civics|economics|gk|general knowledge")
+_LABEL = re.compile(rf"(?<![A-Za-z])((?i:{_SUBJECT_WORDS})|[A-Z][A-Z &/]{{2,24}}?)\s*:\s*")
+_SUBJECT_FIRST = re.compile(rf"^\W*((?i:{_SUBJECT_WORDS}))\b\s*[-–:,]?\s*(.+)$")
+_REFERENCE = re.compile(r"\b(?:ch(?:apter|\.)?\s*(?:no\.?)?\s*[-:.]?\s*\d|ex(?:ercise|\.)?\s*[-:.]?\s*\d|p(?:g|ages?|\.)\s*[-:.]?\s*\d|"
+                        r"(?:unit|lesson)\s*[-:.]?\s*\d)", re.IGNORECASE)
 _NOT_SUBJECT = {"HW", "NOTE", "DATE", "CLASS", "SUB", "PS", "NB", "IMP", "IMPORTANT", "HOMEWORK", "REMINDER"}
 _SIGNOFF = re.compile(r"\b(?:regards|thanks|thank you|warm regards|sincerely|best wishes)\b.*$", re.IGNORECASE | re.DOTALL)
 _EXERCISE = re.compile(r"\bex(?:ercise|\.)?\s*[-:.]?\s*(\d{1,2}(?:\.\d+)?\s*[-.]?\s*[A-Za-z]?)\b", re.IGNORECASE)
@@ -54,7 +60,7 @@ def _questions(raw: str) -> list[int]:
 
 
 def _task(subject: str, text: str) -> Task:
-    t = Task(subject=subject.title(), text=_tidy(text))
+    t = Task(subject=subject.title() if subject else "", text=_tidy(text))
     if m := _EXERCISE.search(text):
         t.exercise = re.sub(r"[\s.-]+", " ", m.group(1)).strip().upper()
     elif re.search(r"enhance\s+our\s+learning|end\s+of\s+chapter|chapter\s+end|review\s+questions", text, re.IGNORECASE):
@@ -76,8 +82,14 @@ def parse_note(text: str) -> Note:
     """No tasks means this is not a school note (a numbered question list, a greeting): the caller falls back."""
     flat = " ".join(text.split())
     flat = _SIGNOFF.sub("", flat)
-    marks = [m for m in _LABEL.finditer(flat) if m.group(1).strip() not in _NOT_SUBJECT and not m.group(1).strip().isdigit()]
+    marks = [m for m in _LABEL.finditer(flat) if m.group(1).strip().upper() not in _NOT_SUBJECT and not m.group(1).strip().isdigit()]
     if not marks:
+        # "Science chapter 1", "Maths - exercise 4 B": the subject first, no colon. Or no subject at all ("chapter 5 fractions"): the
+        # builder then looks through every book the family has.
+        if (m := _SUBJECT_FIRST.match(flat)) and _REFERENCE.search(m.group(2)):
+            return Note([_task(m.group(1), m.group(2))])
+        if len(flat) <= 300 and _REFERENCE.search(flat):
+            return Note([_task("", flat)])
         return Note([])
     head = flat[: marks[0].start()]
     cls = re.search(r"\(([IVX]{1,4}\s*-?\s*[A-Z]?|\d{1,2}\s*-?\s*[A-Z]?)\)", head)
@@ -98,7 +110,7 @@ def task_title(t: Task) -> str:
     """Short name for the homework list: "Maths: Exercise 12 B", "Biology: Chapter 7"."""
     what = (("Enhance our learning" if t.exercise == ENHANCE else f"Exercise {t.exercise}") if t.exercise else f"Chapter {t.chapter}" if t.chapter
             else f"Pages {t.pages[0]}-{t.pages[1]}" if t.pages and t.pages[0] != t.pages[1] else "Homework")
-    return f"{t.subject}: {what}"
+    return f"{t.subject}: {what}" if t.subject else what
 
 
 def task_text(t: Task) -> str:

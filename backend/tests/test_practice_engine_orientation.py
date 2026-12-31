@@ -187,13 +187,49 @@ async def test_orient_uses_the_model_when_tesseract_cannot_tell(monkeypatch):
 
     monkeypatch.setattr(practice_engine, "_model_rotation", fake)
     monkeypatch.setattr(practice_engine, "_rotate_cardinal", lambda im: im)  # Tesseract: no opinion
+    monkeypatch.setattr(practice_engine, "_readability", lambda im: None)
     practice_engine._rot_cache.clear()
     page = _page()
     upside_down = cv2.rotate(page, cv2.ROTATE_180)
     out = await practice_engine.orient(upside_down, "sk-test", "station-1")
     assert np.array_equal(out, page)
     await practice_engine.orient(upside_down, "sk-test", "station-1")
-    assert len(calls) == 1  # second look reuses the station's answer, no extra model call
+    assert len(calls) == 2  # asked twice the first time (it must agree with itself); the second look reuses the answer
+
+
+@pytest.mark.asyncio
+async def test_orient_ignores_a_model_that_contradicts_itself(monkeypatch):
+    """The model turned an upright page about one time in three: two different answers mean 'do nothing'."""
+    answers = iter([180, 0])
+
+    async def flaky(img, key):
+        return next(answers)
+
+    monkeypatch.setattr(practice_engine, "_model_rotation", flaky)
+    monkeypatch.setattr(practice_engine, "_rotate_cardinal", lambda im: im)
+    monkeypatch.setattr(practice_engine, "_readability", lambda im: None)  # nothing to check against
+    practice_engine._rot_cache.clear()
+    page = _page()
+    assert np.array_equal(await practice_engine.orient(page, "sk-test", "station-flaky"), page)
+
+
+@pytest.mark.asyncio
+async def test_orient_only_turns_a_page_when_it_then_reads_better(monkeypatch):
+    """With a reader to check against, a turn (or a mirror) is kept only if the writing clearly reads better afterwards."""
+    page = _page()
+    mirrored = cv2.flip(page, 1)
+
+    def reads(im):                     # stand-in for Tesseract: only the original page reads
+        return 9.0 if np.array_equal(im, page) else 0.5
+
+    monkeypatch.setattr(practice_engine, "_readability", reads)
+    monkeypatch.setattr(practice_engine, "_rotate_cardinal", lambda im: im)
+    practice_engine._orient_cache.clear()
+    assert np.array_equal(await practice_engine.orient(mirrored, "", "station-m"), page)           # a mirrored photo is un-mirrored
+    assert np.array_equal(await practice_engine.orient(page, "", "station-u"), page)               # an upright page is left alone
+    # nothing reads any better in any orientation: untouched
+    monkeypatch.setattr(practice_engine, "_readability", lambda im: 1.0)
+    assert await practice_engine.orient(mirrored, "", "station-n") is mirrored or np.array_equal(await practice_engine.orient(mirrored, "", "station-n"), mirrored)
 
 
 @pytest.mark.asyncio
@@ -203,6 +239,7 @@ async def test_orient_without_a_key_never_calls_the_model(monkeypatch):
 
     monkeypatch.setattr(practice_engine, "_model_rotation", boom)
     monkeypatch.setattr(practice_engine, "_rotate_cardinal", lambda im: im)
+    monkeypatch.setattr(practice_engine, "_readability", lambda im: None)
     page = _page()
     assert (await practice_engine.orient(page, "", "station-2")) is page
 
