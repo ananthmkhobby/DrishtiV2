@@ -35,6 +35,8 @@ frontend/.next/
 frontend/out/
 frontend/*.tsbuildinfo
 npm-debug.log*
+e2e/node_modules/
+e2e/output/
 
 # ─── Local scratch ─────────────────────────────────────────────────────────
 *.log
