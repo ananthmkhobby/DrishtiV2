@@ -74,7 +74,9 @@ async def get_activity(child_id: uuid.UUID, item_id: str, db: DB, p: AnyPrincipa
     if item["type"] == "feeling":
         return {"id": item["id"], "type": "feeling", "title": adventure_service.TYPE_TITLES["feeling"], "moods": list(adventure_service.MOODS), "status": item["status"], "mood": plan.mood}
     band = skills.band_for(parse_grade(child.grade))
-    act = await adventure_service.activity_for(db, item, band, get_settings().openai_api_key or "")
+    from app import llm_client
+
+    act = await adventure_service.activity_for(db, item, band, llm_client.effective_chat_api_key(get_settings()))
     return adventure_service.activity_view(item, act)
 
 
@@ -108,7 +110,9 @@ async def post_answer(
         heard = (await practice_service.transcribe_tutor_audio(await read_audio(audio), f"answer.{_AUDIO_EXT[kind]}", settings)).strip()
         if not heard:
             raise ACIError("NO_SPEECH", "I didn't catch that. Try saying it again?", 422)
-    out = await adventure_service.answer_step(db, child, plan, item_id, step, heard[:1000], settings.openai_api_key or "")
+    from app import llm_client
+
+    out = await adventure_service.answer_step(db, child, plan, item_id, step, heard[:1000], llm_client.effective_chat_api_key(settings))
     return {**out, "heard": heard if audio is not None else None}
 
 
@@ -116,7 +120,9 @@ async def post_answer(
 async def post_finish(child_id: uuid.UUID, item_id: str, db: DB, p: AnyPrincipal):
     child = await _kid(db, child_id, p)
     plan = await adventure_service.build_plan(db, child)
-    return await adventure_service.complete_item(db, child, plan, item_id, get_settings().openai_api_key or "")
+    from app import llm_client
+
+    return await adventure_service.complete_item(db, child, plan, item_id, llm_client.effective_chat_api_key(get_settings()))
 
 
 # ─── parent ──────────────────────────────────────────────────────────────────

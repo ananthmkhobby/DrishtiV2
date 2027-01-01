@@ -1,9 +1,11 @@
 "use client";
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useCamera } from "@/hooks/useCamera";
 import {
   ApiError, askHelp as requestHelp, getAttempt, getProgress, nextQuestion, skipExplanation, uploadAttempt, type Attempt, type MistakeMark, type Progress,
 } from "@/lib/api";
-import { frameDiff, IDLE, isGuidance, mistakeOf, noteFor, stepViews, toCoach, type Coach, type StepView } from "@/lib/coach";
+import { captureAttemptImage, frameDiff, meanBrightness, thumbnail } from "@/lib/notebook";
+import { IDLE, isGuidance, mistakeOf, noteFor, stepViews, toCoach, type Coach, type StepView } from "@/lib/coach";
 
 const MIN_GAP_MS = 10000; // never upload a photo more often than this, unless the child asks ("check")
 const LOOK_EVERY_MS = 2500; // how often we glance at the camera
@@ -11,31 +13,11 @@ const CHANGED = 0.003; // fraction of pixels that moved a lot = "new writing"
 const STILL = 0.02; // two glances this alike = the page is not moving (camera noise stays well under this)
 const MAX_WAIT_MS = 6000; // never wait longer than this for a perfectly still page
 const REFRESH_MS = 20000; // re-check an unchanged page this often while still unsolved
-const POLL_MS = 900;
+const POLL_MS = 400;
 const POLL_TIMEOUT_MS = 60000;
-const THUMB_W = 96;
-const THUMB_H = 54;
-const MAX_W = 1280;
-
-function thumbnail(video: HTMLVideoElement, canvas: HTMLCanvasElement): Uint8Array | null {
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx || !video.videoWidth) return null;
-  canvas.width = THUMB_W;
-  canvas.height = THUMB_H;
-  ctx.drawImage(video, 0, 0, THUMB_W, THUMB_H);
-  const { data } = ctx.getImageData(0, 0, THUMB_W, THUMB_H);
-  const gray = new Uint8Array(THUMB_W * THUMB_H);
-  for (let i = 0; i < gray.length; i++) gray[i] = (data[i * 4] * 77 + data[i * 4 + 1] * 150 + data[i * 4 + 2] * 29) >> 8;
-  return gray;
-}
-
-function jpeg(video: HTMLVideoElement, canvas: HTMLCanvasElement): Promise<Blob | null> {
-  const scale = Math.min(1, MAX_W / video.videoWidth);
-  canvas.width = Math.round(video.videoWidth * scale);
-  canvas.height = Math.round(video.videoHeight * scale);
-  canvas.getContext("2d")?.drawImage(video, 0, 0, canvas.width, canvas.height);
-  return new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.72));
-}
+const LONG_POLL_SEC = 18;
+const MAX_DIM = 1600;
+const MIN_BRIGHTNESS = 18; // reject pitch-dark frames on auto-capture before spending upload bandwidth
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -43,8 +25,19 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * The live loop: glance at the camera, upload only when the page changed,
  * poll the grader, and turn the result into prompter state.
  */
-export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoElement | null>, cameraReady: boolean, opts: { stand?: boolean; hold?: boolean; manual?: boolean } = {}) {
-  const refreshMs = opts.stand ? Infinity : REFRESH_MS;   // on a stand the page sits there for minutes: look again only when it changes or the child says "check"
+export function useLiveCoach(
+  stationId: string,
+  opts: {
+    practising: boolean;
+    started?: boolean;
+    facing?: "environment" | "user";
+    stand?: boolean;
+    manual?: boolean;
+    hold?: boolean;
+  },
+) {
+  const { practising, started = true, facing = "environment", stand, manual, hold: holdOpt } = opts;
+  const refreshMs = stand ? Infinity : REFRESH_MS;   // on a stand the page sits there for minutes: look again only when it changes or the child says "check"
   // The guidance only changes when a new real answer arrives; looking, notes and the live reading sit beside it.
   const [coach, setCoach] = useState<Coach>(IDLE);
   const [mistake, setMistake] = useState<{ attemptId: string; mark: MistakeMark } | null>(null);
@@ -53,11 +46,16 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
   const [reading, setReading] = useState<StepView[]>([]);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
+  // Wait for the server's mode before requesting a camera; start before `started` so StandSetup shows camera health.
+  const cameraOn = practising && progress?.local_homework_scan === false && !progress.done;
+  const camera = useCamera({ facing, autoStart: cameraOn });
+  const { videoRef } = camera;
+  const cameraReady = cameraOn && started && camera.state === "ready";
   const [error, setError] = useState<string | null>(null);
   const [authLost, setAuthLost] = useState(false);
 
-  const manualRef = useRef(!!opts.manual);
-  useEffect(() => { manualRef.current = !!opts.manual; }, [opts.manual]);
+  const manualRef = useRef(!!manual);
+  useEffect(() => { manualRef.current = !!manual; }, [manual]);
   const attemptRef = useRef<Attempt | null>(null);
   const questionIdRef = useRef<string | null>(null);
   const lastThumb = useRef<Uint8Array | null>(null);
@@ -68,10 +66,11 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
   // While Drishti is talking (or a result is on screen being read), the child is listening, not writing: do not look at the page.
   const hold = useRef(false);
   const rebase = useRef(false); // when the hold ends, forget how the page looked before it: only a change made AFTER it counts
-  useEffect(() => { hold.current = !!opts.hold; if (opts.hold) rebase.current = true; }, [opts.hold]);
+  useEffect(() => { hold.current = !!holdOpt; if (holdOpt) rebase.current = true; }, [holdOpt]);
   const emptyReads = useRef(0); // consecutive looks that read nothing: the page is not readable, so stop re-sending it at every flicker
   const force = useRef(false);
   const canvas = useRef<HTMLCanvasElement | null>(null);
+  const lookRef = useRef<(() => Promise<void>) | null>(null);
 
   const apply = useCallback((a: Attempt | null) => {
     attemptRef.current = a;
@@ -100,7 +99,10 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
     else setError(e instanceof ApiError ? e.message : "Can't reach the server. I'll keep trying.");
   }, []);
 
+  // A poll started before a submission or question change cannot overwrite its result.
+  const progressRevision = useRef(0);
   const applyProgress = useCallback((p: Progress) => {
+    progressRevision.current++;
     setProgress(p);
     if (p.question_id !== questionIdRef.current) {
       questionIdRef.current = p.question_id;
@@ -115,8 +117,9 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
     let live = true;
     const tick = async () => {
       try {
+        const revision = progressRevision.current;
         const p = await getProgress(stationId);
-        if (!live) return;
+        if (!live || revision !== progressRevision.current) return;
         setError(null);
         applyProgress(p);
       } catch (e) {
@@ -137,24 +140,59 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
     let live = true;
     canvas.current ??= document.createElement("canvas");
 
+    const pollMark = async (attemptId: string) => {
+      // Runs detached after the verdict so `busy` is already released and the child can tap Check immediately.
+      // Long-polls (?wait=18&wait_mark=true) so the circle arrives as soon as marking finishes without 3s polling gaps.
+      const t1 = Date.now();
+      let failures = 0;
+      while (live && attemptRef.current?.attempt_id === attemptId && Date.now() - t1 < 100000) {
+        let a: Attempt;
+        try {
+          a = await getAttempt(attemptId, { wait: LONG_POLL_SEC, waitMark: true });
+          failures = 0;
+        } catch {
+          failures++;
+          if (failures > 3) break;
+          await sleep(1000);
+          continue;
+        }
+        if (mistakeOf(a)) {
+          if (live && attemptRef.current?.attempt_id === attemptId) apply(a);
+          break;
+        }
+        if (a.validation_reason_code === "no_new_work_since_last_capture" || a.latency_ms_breakdown?.mark_done) break;
+        await sleep(500);
+      }
+    };
+
     const settle = async (first: Attempt) => {
       let a = first;
       apply(a);
       const t0 = Date.now();
+      let failures = 0;
       while (live && a.status === "processing" && Date.now() - t0 < POLL_TIMEOUT_MS) {
-        await sleep(POLL_MS);
-        a = await getAttempt(a.attempt_id);
+        try {
+          a = await getAttempt(a.attempt_id, { wait: LONG_POLL_SEC });
+          failures = 0;
+        } catch (err) {
+          failures++;
+          if (failures > 2) throw err;
+          await sleep(POLL_MS);
+          continue;
+        }
+        if (a.status === "processing") await sleep(POLL_MS);
       }
       if (live) apply(a);
-      // The circle is drawn a little after the answer is ready (it takes several AI looks), so a mistake without one yet is checked again
-      // for a while, and the circle is added to the screen (and the big screen) when it arrives.
-      if (live && a.status === "complete" && a.error_step_index != null && !mistakeOf(a)) {
-        const t1 = Date.now();
-        while (live && attemptRef.current?.attempt_id === a.attempt_id && Date.now() - t1 < 100000) {
-          await sleep(3000);
-          try { a = await getAttempt(a.attempt_id); } catch { continue; }
-          if (mistakeOf(a)) { if (live && attemptRef.current?.attempt_id === a.attempt_id) apply(a); break; }
-        }
+      // The circle is drawn a little after the answer is ready, so wait for it in the background without blocking Check.
+      // Skip carried-forward unchanged attempts (they never trigger new marking).
+      if (
+        live
+        && a.status === "complete"
+        && a.error_step_index != null
+        && a.validation_reason_code !== "no_new_work_since_last_capture"
+        && !mistakeOf(a)
+      ) {
+        void pollMark(a.attempt_id);
       }
     };
 
@@ -167,7 +205,13 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
 
       const thumb = thumbnail(video, cv);
       if (!thumb) return;
-      if (rebase.current) { rebase.current = false; lastThumb.current = thumb; prevGlance.current = thumb; changedAt.current = 0; return; }
+      if (rebase.current) {
+        rebase.current = false;
+        lastThumb.current = thumb;
+        prevGlance.current = thumb;
+        changedAt.current = 0;
+        if (!force.current) return; // an explicit Check still proceeds after rebasing
+      }
       // wait until the page is still (a moving hand is not "finished writing"), but never more than MAX_WAIT_MS
       const still = !!prevGlance.current && frameDiff(thumb, prevGlance.current) <= STILL;
       prevGlance.current = thumb;
@@ -180,10 +224,15 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
       if (!force.current && !stale && !(changed && (still || waited))) return;
 
       if (!force.current && Date.now() - lastSentAt.current < MIN_GAP_MS) return;
+      // Client darkness pre-gate: skip pitch-dark auto-captures locally with zero network upload (never gate a forced Check).
+      if (!force.current && meanBrightness(thumb) < MIN_BRIGHTNESS) {
+        setNote("It's too dark. Add some light.");
+        return;
+      }
       const fresh = force.current || changed;
       busy.current = true;
       try {
-        const blob = await jpeg(video, cv);
+        const blob = await captureAttemptImage(video, cv, MAX_DIM);
         if (!blob) return;
         force.current = false;
         changedAt.current = 0;
@@ -200,9 +249,11 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
       }
     };
 
+    lookRef.current = look;
     const id = setInterval(() => void look(), LOOK_EVERY_MS);
     return () => {
       live = false;
+      lookRef.current = null;
       clearInterval(id);
     };
   }, [cameraReady, stationId, videoRef, apply, fail, refreshMs]);
@@ -239,7 +290,8 @@ export function useLiveCoach(stationId: string, videoRef: RefObject<HTMLVideoEle
   /** Look again right now, even if the page hasn't changed. */
   const checkNow = useCallback(() => {
     force.current = true;
+    void lookRef.current?.();
   }, []);
 
-  return { coach, mistake, looking, note, reading, frameUrl, progress, error, authLost, askHint, askHelp, checkNow, goNext };
+  return { camera, coach, mistake, looking, note, reading, frameUrl, progress, applyProgress, error, authLost, askHint, askHelp, checkNow, goNext };
 }

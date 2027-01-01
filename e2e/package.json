@@ -1,0 +1,13 @@
+{
+  "name": "drishti-e2e-proof",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "proof": "node run-proof.mjs",
+    "report": "node lib/report-builder.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
+  }
+}

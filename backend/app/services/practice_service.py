@@ -133,20 +133,25 @@ def _coerce_generated_questions(raw_questions: list, fallback_subject: str | Non
 
 
 async def _call_generate_llm(system_prompt: str, user_prompt: str, api_key: str, timeout_sec: int, model: str | None = None) -> dict:
-    """OpenAI call + JSON parse. Returns the parsed object, or {} on any failure."""
+    """OpenAI-compatible chat call + JSON parse. Returns the parsed object, or {} on any failure."""
+    if not api_key:
+        logger.warning("Concept generation: no LLM API key configured")
+        return {}
     try:
-        from openai import AsyncOpenAI
+        from app import llm_client
+
+        client = llm_client.get_chat_client(api_key)
+        resolved_model = llm_client.resolve_chat_model(model or "gpt-4o", vision=False)
     except ImportError:
         logger.warning("Concept generation: openai client not installed")
         return {}
-    if not api_key:
-        logger.warning("Concept generation: no OpenAI API key configured")
+    except Exception as exc:
+        logger.warning("Concept generation: client setup failed: %s", exc)
         return {}
 
-    client = AsyncOpenAI(api_key=api_key)
     try:
         resp = await client.chat.completions.create(
-            model=model or "gpt-4o",
+            model=resolved_model,
             temperature=0.4,
             timeout=timeout_sec,
             messages=[
@@ -192,58 +197,83 @@ async def generate_concept(
 # Gate D router — decides whether the deterministic checker applies
 # =============================================================================
 
-def run_gate_d(step_texts: list[str], prev_step_text: str | None) -> dict | None:
+def run_gate_d(
+    step_texts: list[str],
+    prev_step_text: str | None,
+    *,
+    question_text: str = "",
+) -> dict | None:
     """
     Deterministic arithmetic/algebra check, in priority order. Every dict
-    returned carries a "step_index" (0-based, into step_texts) pinpointing
-    WHICH recognized step the result is about — the step that introduced an
-    arithmetic_error, or the latest step for an arithmetically_valid result.
+    returned carries an ABSOLUTE "step_index" (0-based, into step_texts)
+    pinpointing WHICH recognized step the result is about.
 
-      1. Every consecutive pair WITHIN this capture's own recognized steps
-         (most direct evidence — one photo, one derivation, already ordered
-         top-to-bottom by the vision model). Covers both an equation-to-
-         equation transformation and a bare result line with no repeated
-         "=" (e.g. "2/3 + 1/3" then, on the next line, just "21/3") — a
-         single capture's OWN steps were never checked against each other
-         before, only the last step against a DIFFERENT capture's last
-         step, which is exactly why a wrong bare-result line on the same
-         page as its setup fell through to the LLM entirely undetected
-         (confirmed root cause, reported 2026-09-16). Scans oldest to
-         newest and returns the first arithmetic_error found, else the
-         last arithmetically_valid result.
-      2. This capture's latest step vs. the PREVIOUS capture's latest step
-         — continuity across separate photos of the same ongoing attempt.
-      3. The latest step alone, as a closed equation.
-
-    Returns None when nothing above applies — Gate E/F's LLM path handles
-    it instead. Never guesses.
+    Multi-question notebook guard:
+      - If a step matches the current question's equation (e.g. "2x + 3 = 11"
+        inside "Solve: 2x + 3 = 11"), slice from the LAST such step so older
+        solved problems above it on the same notebook page are never compared
+        against the new problem, while keeping `step_index` absolute.
+      - Even without a restated question (or on word problems), never flag a
+        solved bare assignment (`x = 7`) transitioning into a new unsolved
+        equation (`2x = 11 - 3` or `2x + 5 = 19`) as an arithmetic error.
+      - Across separate captures (`prev_step_text`), skip when the previous
+        capture already ended on a bare solved assignment (`x = 7` or a wrong
+        `x = 5` that the child just corrected to `x = 4`), or when the current
+        step is the question's own opening equation.
     """
+    offset = 0
+    if question_text and step_texts:
+        # Find the EARLIEST non-solved step matching an equation from the question.
+        # Only slice off steps above it when those preceding steps end in a solved assignment
+        # (so multi-equation questions like "Solve: 3x = 21; 2x + 3 = 11", "Verify x = 4...",
+        # or a restated equation after a mistake never hide an earlier error).
+        for idx, text in enumerate(step_texts):
+            if (
+                practice_engine.step_matches_question_equation(text, question_text)
+                and not practice_engine.is_solved_assignment(text)
+            ):
+                if idx > 0 and practice_engine.is_solved_assignment(step_texts[idx - 1]):
+                    offset = idx
+                break
+    active = step_texts[offset:]
+
     best_valid = None
-    for i in range(1, len(step_texts)):
+    for i in range(1, len(active)):
+        prev_s, curr_s = active[i - 1], active[i]
         try:
-            result = (
-                practice_engine.check_step_transformation(step_texts[i - 1], step_texts[i])
-                or practice_engine.check_bare_expression_equality(step_texts[i - 1], step_texts[i])
-            )
+            # Any solved bare assignment/reduced fraction ("x = 7", "x = 3/4") ending a block
+            # (or listing multiple roots like "x = 2", "x = 3") is not compared forward against the next line.
+            if practice_engine.is_solved_assignment(prev_s):
+                result = None
+            else:
+                result = (
+                    practice_engine.check_step_transformation(prev_s, curr_s)
+                    or practice_engine.check_bare_expression_equality(prev_s, curr_s)
+                )
         except Exception:  # a maths parser quirk must never fail the attempt; the AI checks this pair instead
             result = None
         if result is None:
             continue
-        result["step_index"] = i
+        result["step_index"] = offset + i
         if result["verdict"] == "arithmetic_error":
             return result
         best_valid = result
     if best_valid is not None:
         return best_valid
 
-    if prev_step_text and step_texts:
-        result = practice_engine.check_step_transformation(prev_step_text, step_texts[-1])
-        if result is not None:
-            result["step_index"] = len(step_texts) - 1
-            return result
+    if prev_step_text and active:
+        curr_last = active[-1]
+        if (
+            not practice_engine.is_solved_assignment(prev_step_text)
+            and not practice_engine.step_matches_question_equation(curr_last, question_text)
+        ):
+            result = practice_engine.check_step_transformation(prev_step_text, curr_last)
+            if result is not None:
+                result["step_index"] = len(step_texts) - 1
+                return result
 
-    if step_texts:
-        result = practice_engine.check_arithmetic_step(step_texts[-1])
+    if active:
+        result = practice_engine.check_arithmetic_step(active[-1])
         if result is not None:
             result["step_index"] = len(step_texts) - 1
         return result
@@ -667,13 +697,15 @@ async def _validate_cloud(
     prompt: str, api_key: str, timeout: int, system_prompt: str = _VALIDATE_SYSTEM_PROMPT, model: str = "gpt-4o",
 ) -> dict | None:
     try:
-        from openai import AsyncOpenAI
-    except ImportError:
+        from app import llm_client
+
+        client = llm_client.get_chat_client(api_key)
+        resolved_model = llm_client.resolve_chat_model(model, vision=False)
+    except Exception:
         return None
-    client = AsyncOpenAI(api_key=api_key)
     try:
         resp = await client.chat.completions.create(
-            model=model,
+            model=resolved_model,
             temperature=0,
             timeout=timeout,
             messages=[
@@ -781,11 +813,20 @@ async def validate_step(
     if result is None and openai_api_key:
         result = await _validate_cloud(prompt, openai_api_key, timeout_sec, system_prompt, cloud_model)
         source = "cloud"
-        if (result and confirm_model and confirm_model != cloud_model
-                and result.get("validation_status") in _MISTAKE_STATUSES):
-            second = await _validate_cloud(prompt, openai_api_key, timeout_sec, system_prompt, confirm_model)
-            if second is not None:
-                result = second
+        if (result and confirm_model and result.get("validation_status") in _MISTAKE_STATUSES):
+            # Compare RESOLVED model IDs so providers where both default to the same model (e.g.
+            # claude-cli sonnet, or single LLM_TEXT_MODEL) never call the exact same model twice.
+            from app import llm_client
+
+            try:
+                res_cloud = llm_client.resolve_chat_model(cloud_model, vision=False)
+                res_confirm = llm_client.resolve_chat_model(confirm_model, vision=False)
+            except Exception:
+                res_cloud, res_confirm = cloud_model, confirm_model
+            if res_confirm != res_cloud:
+                second = await _validate_cloud(prompt, openai_api_key, timeout_sec, system_prompt, confirm_model)
+                if second is not None:
+                    result = second
     if result is None:
         return {
             "validation_status": "ambiguous",
@@ -1080,10 +1121,12 @@ async def _llm_call(system_prompt: str, user_prompt: str, *, ollama_base_url, ol
     if result is None and openai_api_key:
         source = "cloud"
         try:
-            from openai import AsyncOpenAI
-            client = AsyncOpenAI(api_key=openai_api_key)
+            from app import llm_client
+
+            client = llm_client.get_chat_client(openai_api_key)
+            resolved_model = llm_client.resolve_chat_model("gpt-4o-mini", vision=False)
             resp = await client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=resolved_model,
                 temperature=0.3,
                 timeout=timeout_sec,
                 messages=[
@@ -1385,31 +1428,44 @@ def _what_is_wrong(question: PracticeQuestion, step_text: str, validation: dict)
 
 
 def _crop_matches(step_text: str, blind: list[str]) -> bool:
-    """Does a blind reading of a cropped line say what the step says? Digits and + x / signs for sums, letters otherwise."""
+    """Does a blind reading of a cropped line say what the step says? Exact ordered match for math/symbols, fuzzy letters otherwise."""
     import difflib
 
-    want = practice_engine.math_skeleton(step_text)
-    got = "".join(practice_engine.math_skeleton(x) for x in blind)
-    if any(ch.isdigit() for ch in want):
-        return bool(got) and practice_engine._is_subsequence(want, got)
+    from app.ocr import hybrid_ocr
+
+    if hybrid_ocr._has_math_or_symbol(step_text):
+        # Accept an exact ordered match on ANY individual line in the crop (so a cut-off edge fragment of a
+        # neighbouring line doesn't reject a valid crop) or on the joined crop, while rejecting partial
+        # substring hits like "x = 5" inside "3x + 5 = 20" and transposed variables like "5 - 3x" vs "5x - 3".
+        candidates = list(blind) + ([" ".join(blind)] if len(blind) > 1 else [])
+        return any(hybrid_ocr.same_line_text(step_text, cand) for cand in candidates)
     a = re.sub(r"[^a-z0-9]", "", step_text.lower())
     c = re.sub(r"[^a-z0-9]", "", " ".join(blind).lower())
     return bool(a) and difflib.SequenceMatcher(None, a, c).ratio() >= 0.6
 
 
-async def _ground_step(image_bgr, steps: list[dict], idx: int, api_key: str, model: str) -> list[float] | None:
+async def _ground_step(
+    image_bgr, steps: list[dict], idx: int, api_key: str, model: str, *, use_local_ocr: bool = False,
+) -> list[float] | None:
     """
-    The real box of one written line. The extraction call's own boxes are placeholders ([100,200,300,250]), which is why circles used to miss.
-    A labelled-cell look says roughly where the lines are, the pen strokes near there give tight candidate boxes, and each candidate is read
-    again on its own: the box is used only if what it holds is the step's text. If the cell look pointed at the wrong place, the rest of the page
-    is tried the same way, so a circle is never drawn on something that merely looks like a line.
+    The real box of one written line. When hybrid local OCR is enabled, try a unique pixel-exact
+    RapidOCR row match first (0 vision calls). Otherwise fall back to the labelled-cell look +
+    pen-stroke candidate verification.
     """
     text = steps[idx].get("text", "")
-    cells = None
-    for _ in range(2):    # the cell look sometimes comes back unusable; one more try is cheap
-        cells = await practice_engine.locate_lines(image_bgr, [x.get("text", "") for x in steps], api_key, model)
-        if cells:
-            break
+    if use_local_ocr:
+        from app.config import get_settings
+        from app.ocr import hybrid_ocr
+
+        ocr_pass = await hybrid_ocr.run_local_ocr(
+            image_bgr, timeout_sec=get_settings().practice_hybrid_ocr_timeout_sec,
+        )
+        if ocr_pass is not None:
+            hit = hybrid_ocr.match_step_to_row(text, ocr_pass.rows)
+            if hit is not None:
+                return list(hit[1].box)
+
+    cells = await practice_engine.locate_lines(image_bgr, [x.get("text", "") for x in steps], api_key, model)
     pools: list[list[list[float]]] = []
     if cells:
         whole = [min(b[0] for b in cells), min(b[1] for b in cells), max(b[2] for b in cells), max(b[3] for b in cells)]
@@ -1427,90 +1483,223 @@ async def _ground_step(image_bgr, steps: list[dict], idx: int, api_key: str, mod
             if any(abs(box[0] - t[0]) < 5 and abs(box[1] - t[1]) < 5 for t in tried):
                 continue
             tried.append(box)
-            if len(tried) > 4:       # each try is a vision read; the right line is nearly always among the first few, and a mis-read step never matches any
+            if len(tried) > 2:       # cap vision calls per mark so background marking never starves the next attempt
                 return None
             crop = practice_engine.crop_step(image_bgr, box)
             if crop is None:
                 continue
-            blind = await practice_engine.blind_page_read(crop, api_key, model)
+            blind = await practice_engine.blind_page_read(crop, api_key, model, is_crop=True)
             if blind and _crop_matches(text, blind):
                 return box
     return None
 
 
-async def _mark_mistake(image_bgr, step: dict, question: PracticeQuestion, validation: dict, api_key: str, model: str,
-                        steps: list[dict] | None = None, idx: int = 0, turned: dict | None = None, upright: bool = False) -> dict | None:
-    """Where on the photo the mistake is, or None. Never raises: marking is an extra, grading must not depend on it."""
-    import cv2
+import itertools as _itertools
 
+# Monotonic per-process sequence so ordering works across question changes (attempt_no resets per question).
+_station_mark_seq = _itertools.count(1)
+# station_key -> (seq, mark_task); only mark_task is cancelled on supersession so _attach_mark always
+# runs to persist mark_done=True, log ai_usage, and notify long-poll waiters.
+_station_mark_tasks: dict[str, tuple[int, asyncio.Task]] = {}
+
+
+def _register_station_mark(station_key: str | None, attempt_seq: int, mark_task: asyncio.Task) -> None:
+    """Register `mark_task` for `station_key`; cancel whichever mark_task is older by monotonic sequence."""
+    if not station_key:
+        return
+    prev = _station_mark_tasks.get(station_key)
+    if prev is not None:
+        prev_seq, prev_task = prev
+        if prev_seq > attempt_seq and not prev_task.done():
+            # A newer attempt already owns marking for this station; cancel this older mark_task instead.
+            mark_task.cancel()
+            return
+        if prev_seq < attempt_seq and not prev_task.done():
+            prev_task.cancel()
+    _station_mark_tasks[station_key] = (attempt_seq, mark_task)
+
+
+def _cancel_station_mark(station_key: str | None, *, before_seq: int | None = None) -> None:
+    """Cancel an older in-flight background mark_task for a station once fresher work supersedes it."""
+    if not station_key:
+        return
+    prev = _station_mark_tasks.get(station_key)
+    if prev is None:
+        return
+    prev_seq, prev_task = prev
+    if before_seq is not None and prev_seq >= before_seq:
+        return
+    _station_mark_tasks.pop(station_key, None)
+    if not prev_task.done():
+        prev_task.cancel()
+
+
+async def _mark_mistake(image_bgr, step: dict, question: PracticeQuestion, validation: dict, api_key: str, model: str,
+                        steps: list[dict] | None = None, idx: int = 0, turned: dict | None = None, upright: bool = False,
+                        use_local_ocr: bool = False) -> dict | None:
+    """Where on the photo the mistake is, or None. Never raises: marking is an extra, grading must not depend on it."""
     from app.ocr import error_mark
 
     try:
-        # A circle is only useful on a level, upright photo, and a page photographed tilted or on its side is common: straighten it first.
-        straight = await practice_engine.straighten(image_bgr, [x.get("text", "") for x in (steps or [step])], api_key, model, known_upright=upright)
-        grounded = await _ground_step(straight, steps or [step], idx, api_key, model)
+        grounded: list[float] | None = None
+        # Fast path 1: RapidOCR already grounded this exact step's pixel box on a level, upright image
+        # -> skip straighten() and _ground_step() completely (0 extra vision calls).
+        if step.get("bbox_grounded") and step.get("bbox_level") and upright and step.get("bbox"):
+            grounded = list(step["bbox"])
+        # Fast path 2: image is already upright and we have a step bbox -> accept ONLY when the crop
+        # reads as EXACTLY ONE matching line AND ink_lines finds exactly ONE tight ink box whose
+        # vertical centre lies inside step["bbox"] without expanding across neighbouring lines.
+        elif upright and step.get("bbox"):
+            crop = practice_engine.crop_step(image_bgr, step["bbox"])
+            if crop is not None:
+                blind = await practice_engine.blind_page_read(crop, api_key, model, is_crop=True)
+                if blind and len(blind) == 1 and _crop_matches(step.get("text", ""), blind):
+                    sy1, sy2 = float(step["bbox"][1]), float(step["bbox"][3])
+                    sh = max(1.0, sy2 - sy1)
+                    candidates = await asyncio.to_thread(practice_engine.ink_lines, image_bgr, step["bbox"])
+                    inside = [
+                        b for b in candidates
+                        if sy1 <= (b[1] + b[3]) / 2.0 <= sy2 and (b[3] - b[1]) <= sh * 1.4
+                    ]
+                    if len(inside) == 1:
+                        grounded = list(inside[0])
+
         if grounded is None:
-            return None   # no verified line: no circle at all, never one drawn on a guess
-        if straight is not image_bgr:
-            image_bgr = straight
-            if turned is not None:
-                turned["image"] = straight    # the caller stores this version of the photo, so the circle lands on what the child sees
+            # Fallback: straighten and ground with capped vision budget.
+            straight = await practice_engine.straighten(image_bgr, [x.get("text", "") for x in (steps or [step])], api_key, model, known_upright=upright)
+            grounded = await _ground_step(straight, steps or [step], idx, api_key, model, use_local_ocr=use_local_ocr)
+            if grounded is None:
+                return None   # no verified line: no circle at all, never one drawn on a guess
+            if straight is not image_bgr:
+                image_bgr = straight
+                if turned is not None:
+                    turned["image"] = straight    # the caller stores this version of the photo, so the circle lands on what the child sees
         mark = await error_mark.pinpoint(image_bgr, grounded, step.get("text", ""), _what_is_wrong(question, step.get("text", ""), validation), api_key, model)
         if mark is None:    # the circle could not be pinned to one word, but the line itself is known exactly
             mark = {"box": [round(v, 1) for v in grounded], "kind": "line", "token": ""}
         return mark
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         logger.info("mistake marking failed: %s", exc)
         return None
 
 
-async def _attach_mark(attempt_id: uuid.UUID, session_id: str, mark_task: asyncio.Task, turned: dict, step_index: int | None, steps: list[dict],
-                       tracker: "ai_usage.Tracker | None" = None) -> None:
-    """Wait for the circle, store the straightened photo it was drawn on, and add the circle to the finished attempt. Never raises."""
-    import cv2
+def _encode_stored_jpeg(image_bgr) -> bytes | None:
+    ok, buf = cv2.imencode(".jpg", image_bgr, [cv2.IMWRITE_JPEG_QUALITY, 82, cv2.IMWRITE_JPEG_OPTIMIZE, 1])
+    return buf.tobytes() if ok else None
+
+
+async def _persist_mark_result(
+    attempt_id: uuid.UUID,
+    session_id: str,
+    mark: dict | None,
+    turned: dict,
+    step_index: int | None,
+    steps: list[dict],
+    tracker: "ai_usage.Tracker | None",
+) -> None:
+    """Persist mark_done (plus optional mark & rotated photo) atomically so cancellation never orphans a blob."""
     from app.database import _get_session_factory
 
+    saved_path = None
+    if mark and turned.get("image") is not None:
+        jpeg_bytes = await asyncio.to_thread(_encode_stored_jpeg, turned["image"])
+        if jpeg_bytes:
+            saved_path = await storage_service.save_practice_attempt_image(session_id, str(attempt_id), jpeg_bytes)
+    stale_path: str | None = None
+    async with _get_session_factory()() as db:
+        attempt = await db.get(PracticeAttempt, attempt_id)
+        if attempt is not None:
+            if saved_path:
+                if attempt.image_path and attempt.image_path != saved_path:
+                    stale_path = attempt.image_path
+                attempt.image_path = saved_path
+            if mark and step_index is not None and 0 <= step_index < len(steps) and attempt.recognized_steps:
+                new_steps = [dict(x) for x in attempt.recognized_steps]
+                if step_index < len(new_steps):
+                    new_steps[step_index]["mark"] = mark       # {"box": [x1,y1,x2,y2] in 0..1000 of the stored photo, "kind": exact|line, "token"}
+                    attempt.recognized_steps = new_steps
+            meta = dict(attempt.latency_ms_breakdown or {})
+            meta["mark_done"] = True
+            if tracker is not None and tracker.calls:        # the circle's own AI calls finish after the answer was saved: add them to the record
+                meta["ai"] = tracker.summary()
+            attempt.latency_ms_breakdown = meta
+            await db.commit()
+    if stale_path:
+        await storage_service.delete_blob(stale_path)
+
+
+async def _attach_mark(attempt_id: uuid.UUID, session_id: str, mark_task: asyncio.Task, turned: dict, step_index: int | None, steps: list[dict],
+                       tracker: "ai_usage.Tracker | None" = None, station_key: str | None = None) -> None:
+    """Wait for the circle, store the straightened photo it was drawn on, and record mark_done. Never raises."""
+    from app.services import attempt_events
+
     mark = None
+    cancelled = False
     try:
-        mark = await asyncio.wait_for(mark_task, timeout=120)
-    except Exception as exc:
-        logger.info("mark for attempt %s not ready: %s", attempt_id, exc)
-    try:
-        if mark and turned.get("image") is not None:
-            ok, buf = cv2.imencode(".jpg", turned["image"], [cv2.IMWRITE_JPEG_QUALITY, 92])
-            if ok:
-                await storage_service.save_practice_attempt_image(session_id, str(attempt_id), buf.tobytes())
-        async with _get_session_factory()() as db:
-            attempt = await db.get(PracticeAttempt, attempt_id)
-            if attempt is not None:
-                if mark and step_index is not None and 0 <= step_index < len(steps) and attempt.recognized_steps:
-                    new_steps = [dict(x) for x in attempt.recognized_steps]
-                    if step_index < len(new_steps):
-                        new_steps[step_index]["mark"] = mark       # {"box": [x1,y1,x2,y2] in 0..1000 of the stored photo, "kind": exact|line, "token"}
-                        attempt.recognized_steps = new_steps
-                if tracker is not None and tracker.calls:        # the circle's own AI calls finish after the answer was saved: add them to the record
-                    attempt.latency_ms_breakdown = {**(attempt.latency_ms_breakdown or {}), "ai": tracker.summary()}
-                await db.commit()
-    except Exception as exc:
-        logger.warning("could not attach the mark to attempt %s: %s", attempt_id, exc)
-    if tracker is not None and tracker.calls:
-        ai_usage.log_line(f"attempt={attempt_id}", tracker)
+        try:
+            mark = await asyncio.wait_for(mark_task, timeout=120)
+        except asyncio.CancelledError:
+            cancelled = True
+            if not mark_task.done():
+                mark_task.cancel()
+                try:
+                    await mark_task
+                except BaseException:
+                    pass
+        except Exception as exc:
+            logger.info("mark for attempt %s not ready: %s", attempt_id, exc)
+        try:
+            # Shield photo save + DB commit so cancellation cannot abort between writing the file and committing.
+            await asyncio.shield(
+                _persist_mark_result(
+                    attempt_id, session_id, None if cancelled else mark, turned, step_index, steps, tracker,
+                )
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("could not attach the mark to attempt %s: %s", attempt_id, exc)
+    finally:
+        if station_key:
+            cur = _station_mark_tasks.get(station_key)
+            if cur is not None and cur[1] in (asyncio.current_task(), mark_task):
+                _station_mark_tasks.pop(station_key, None)
+        if tracker is not None and tracker.calls:
+            ai_usage.log_line(f"attempt={attempt_id}", tracker)
+        attempt_events.notify(attempt_id)
 
 
-async def _retry_turned(image_bgr, extraction: dict, question_text: str, subject, settings):
+_ROTATE_DEGREES = {
+    cv2.ROTATE_90_CLOCKWISE: 90,
+    cv2.ROTATE_90_COUNTERCLOCKWISE: 270,
+    cv2.ROTATE_180: 180,
+}
+
+
+async def _retry_turned(
+    image_bgr, extraction: dict, question_text: str, subject, settings,
+    *, cache_key: str | None = None, base_deg: int = 0, raw_image=None,
+):
     """
     A page lying on its side (or upside down) is often unreadable the way the camera saw it, and the automatic upright guess can miss it
     (red marker on a wooden table gave no words for it to check). So when a reading came back empty or disagreed with its own second look,
     the photo is turned a quarter each way and half way, each is read and double-checked, and the first turn that reads cleanly is used.
     Returns (extraction, image); both unchanged when no turn helps. Costs extra reads only on an attempt that was failing anyway.
     """
+    from app import llm_client
+
     bad = extraction.get("overall_confidence", 0.0) < 0.4 or not extraction.get("steps")
-    key = settings.openai_api_key or ""
+    key = llm_client.effective_chat_api_key(settings) if hasattr(settings, "llm_provider") else (settings.openai_api_key or "")
+    # Skip the 3 serial rotation retries when the model clearly read an upright off-topic page.
+    if extraction.get("empty_reason") == "off_topic" and extraction.get("overall_confidence", 0.0) >= 0.80:
+        return extraction, image_bgr
     if not bad or not key or extraction.get("empty_reason") == "error":
         return extraction, image_bgr
 
     async def one(code):
-        img = cv2.rotate(image_bgr, code)
+        img = await asyncio.to_thread(cv2.rotate, image_bgr, code)
         ext = await practice_engine.extract_steps(img, question_text, key, subject=subject, model=settings.practice_vision_model, zoom=False)
         if ext.get("empty_reason") == "error" or not ext.get("steps"):
             return None
@@ -1530,8 +1719,25 @@ async def _retry_turned(image_bgr, extraction: dict, question_text: str, subject
             continue
         if r:
             logger.info("practice: the page read cleanly once turned; using the turned photo")
+            combined_deg = (base_deg + _ROTATE_DEGREES[code]) % 360
+            practice_engine.cache_station_rotation(cache_key, combined_deg, raw_image if raw_image is not None else image_bgr)
             return r
     return extraction, image_bgr
+
+
+def _is_mark_upright(extraction: dict) -> bool:
+    """
+    True when mistake marking can treat the page as upright (skipping 4 upright_degrees votes):
+    - Numeric steps require verified=True on every step.
+    - Pure-prose steps (where verify_steps skips setting verified) use high-confidence non-disagreed reads.
+    """
+    steps = extraction.get("steps") or []
+    if not steps:
+        return False
+    has_digits = any(any(ch.isdigit() for ch in (s.get("text") or "")) for s in steps)
+    if has_digits:
+        return all(s.get("verified") for s in steps)
+    return not extraction.get("steps_disagreed") and float(extraction.get("overall_confidence", 0.0) or 0.0) >= 0.80
 
 
 def _with_ai(latency: dict) -> dict:
@@ -1540,12 +1746,17 @@ def _with_ai(latency: dict) -> dict:
     return {**latency, "ai": t.summary()} if t is not None and t.calls else dict(latency)
 
 
-async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAttempt:
-    from app.config import get_settings
-    import numpy as np
+async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession, *, image_bytes: bytes | None = None) -> PracticeAttempt:
     import cv2
+    import numpy as np
+
+    from app import llm_client
+    from app.config import get_settings
+    from app.ocr import hybrid_ocr
 
     settings = get_settings()
+    attempt_seq = next(_station_mark_seq)
+    chat_api_key = llm_client.effective_chat_api_key(settings)
     ai_usage.install()
     tracker = ai_usage.start()
 
@@ -1575,28 +1786,51 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
     image_path = attempt.image_path
     audio_path = attempt.audio_path
     input_type = attempt.input_type
+    initial_meta = dict(attempt.latency_ms_breakdown or {})
     # A question with no answer key (a textbook's, or one written by hand) would be graded by guesswork: write one first.
     if not (question.final_answer or question.expected_solution_graph):
         from app import answer_keys
         session_row = await db.get(Session, attempt.session_id)
-        await answer_keys.ensure_key(db, question, session_row.teacher_id if session_row else None, settings.openai_api_key or "", session_row.grade if session_row else None)
+        await answer_keys.ensure_key(db, question, session_row.teacher_id if session_row else None, chat_api_key, session_row.grade if session_row else None)
     question_text = question.text
 
     attempt.status = "processing"
     await db.commit()
 
-    latency: dict[str, float] = {}
+    latency: dict[str, object] = {}
+    if "upload_bytes" in initial_meta:
+        latency["upload_bytes"] = initial_meta["upload_bytes"]
     transcript = ""  # only ever populated on the audio path; kept defined
     # unconditionally so the low-confidence branch below can safely check it
     # regardless of input_type, instead of a locals()-guarded lookup.
     import time as _time
     from app.services.storage_service import load_frame_bytes
 
+    # Load previous attempt early so hybrid OCR can shortcut unchanged pages before calling OpenAI.
+    prev_attempt = (
+        await db.execute(
+            select(PracticeAttempt)
+            .where(
+                PracticeAttempt.question_id == attempt.question_id,
+                PracticeAttempt.id != attempt.id,
+                PracticeAttempt.attempt_no < attempt.attempt_no,
+            )
+            .order_by(PracticeAttempt.attempt_no.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+    prev_step_text = prev_attempt.recognized_steps[-1].get("text") if prev_attempt and prev_attempt.recognized_steps else None
+    ocr_pass: hybrid_ocr.OcrPass | None = None
+    station_cache_key = str(attempt.station_id) if attempt.station_id is not None else None
+
     if input_type == "audio":
         if not audio_path:
             attempt.status = "failed"
             attempt.error_message = "no_audio_path"
+            attempt.latency_ms_breakdown = _with_ai(latency)
             await db.commit()
+            if tracker.calls:
+                ai_usage.log_line(f"attempt={attempt.id}", tracker)
             return attempt
 
         from app.services.whisper_service import transcribe as transcribe_cloud
@@ -1607,7 +1841,10 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
             logger.warning("Practice attempt %s: failed to load audio: %s", attempt_id, exc)
             attempt.status = "failed"
             attempt.error_message = f"audio_load_failed: {exc}"
+            attempt.latency_ms_breakdown = _with_ai(latency)
             await db.commit()
+            if tracker.calls:
+                ai_usage.log_line(f"attempt={attempt.id}", tracker)
             return attempt
 
         # No image-quality gate for a spoken answer — there's no photo to
@@ -1646,58 +1883,72 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
 
         t0 = _time.monotonic()
         extraction = await practice_engine.extract_steps_from_text(
-            transcript, question_text, settings.openai_api_key or "",
+            transcript, question_text, chat_api_key,
         )
         latency["gate_bc_ms"] += round((_time.monotonic() - t0) * 1000, 1)
     else:
-        if not image_path:
+        if not image_path and image_bytes is None:
             attempt.status = "failed"
             attempt.error_message = "no_image_path"
+            attempt.latency_ms_breakdown = _with_ai(latency)
             await db.commit()
+            if tracker.calls:
+                ai_usage.log_line(f"attempt={attempt.id}", tracker)
             return attempt
 
         try:
-            image_bytes = await load_frame_bytes(image_path)
-            arr = np.frombuffer(image_bytes, np.uint8)
-            image_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            raw_image_bytes = image_bytes if image_bytes is not None else await load_frame_bytes(image_path)
+            if "upload_bytes" not in latency:
+                latency["upload_bytes"] = len(raw_image_bytes)
+
+            def _decode_bgr(buf: bytes):
+                arr = np.frombuffer(buf, np.uint8)
+                return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+            image_bgr = await asyncio.to_thread(_decode_bgr, raw_image_bytes)
             if image_bgr is None:
                 raise ValueError("could not decode image")
         except Exception as exc:
             logger.warning("Practice attempt %s: failed to load image: %s", attempt_id, exc)
             attempt.status = "failed"
             attempt.error_message = f"image_load_failed: {exc}"
+            attempt.latency_ms_breakdown = _with_ai(latency)
             await db.commit()
+            if tracker.calls:
+                ai_usage.log_line(f"attempt={attempt.id}", tracker)
             return attempt
 
         # A student holding the device sideways/upside-down is a common real
         # capture mistake — correct it before anything downstream (quality
-        # gate, vision, bbox) sees the image. Fixed mount correction first
-        # (only a no-op unless this station is desk-mounted) so a reliably-
-        # known 90°+mirror is already undone before the OSD-based guess
-        # runs — OSD reads more reliably on an already-upright page. Either
-        # step re-persists the corrected bytes at the SAME storage path
-        # (save_practice_attempt_image is deterministic on session_id/
-        # attempt_id) so the photo shown back to the student — and the
-        # bbox circle drawn over it — both agree with what the pipeline
-        # actually graded, instead of the pipeline reading a corrected copy
-        # while the student sees the original sideways/mirrored one.
+        # gate, vision, bbox) sees the image.
         original_image_bgr = image_bgr
-        image_bgr = practice_engine.apply_mount_correction(image_bgr, camera_mount)
-        image_bgr = practice_engine.crop_to_page(image_bgr)  # overhead camera: drop the desk, keep the page
-        image_bgr = await practice_engine.orient(image_bgr, settings.openai_api_key or "", str(attempt.station_id))
+        image_bgr = await asyncio.to_thread(practice_engine.apply_mount_correction, image_bgr, camera_mount)
+        image_bgr = await asyncio.to_thread(practice_engine.crop_to_page, image_bgr)  # overhead camera: drop the desk, keep the page
+        pre_orient_bgr = image_bgr
+        practice_engine._last_orient_deg.set(0)
+        t_orient = _time.monotonic()
+        image_bgr = await practice_engine.orient(image_bgr, chat_api_key, station_cache_key)
+        latency["orient_ms"] = round((_time.monotonic() - t_orient) * 1000, 1)
+        orient_deg = practice_engine._last_orient_deg.get()
         if image_bgr is not original_image_bgr:
-            ok, buf = cv2.imencode(".jpg", image_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            if ok:
+            jpeg_bytes = await asyncio.to_thread(_encode_stored_jpeg, image_bgr)
+            if jpeg_bytes:
                 try:
-                    await storage_service.save_practice_attempt_image(
-                        attempt.session_id, str(attempt.id), buf.tobytes(),
+                    old_path = attempt.image_path
+                    new_path = await storage_service.save_practice_attempt_image(
+                        attempt.session_id, str(attempt.id), jpeg_bytes,
                     )
+                    attempt.image_path = new_path
+                    # Commit the new path BEFORE deleting any replaced blob so /photo and crash recovery never 404.
+                    await db.commit()
+                    if old_path and old_path != new_path:
+                        await storage_service.delete_blob(old_path)
                 except Exception as exc:
                     logger.warning("Practice attempt %s: failed to save orientation-corrected image: %s", attempt_id, exc)
 
         # ---- Gate A: capture quality ----
         t0 = _time.monotonic()
-        quality = practice_engine.check_capture_quality(image_bgr)
+        quality = await asyncio.to_thread(practice_engine.check_capture_quality, image_bgr)
         latency["gate_a_ms"] = round((_time.monotonic() - t0) * 1000, 1)
         if not quality.is_valid:
             attempt.capture_quality_status = f"rejected_{quality.reason}"
@@ -1706,56 +1957,209 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
             attempt.student_state = "ambiguous"
             attempt.latency_ms_breakdown = _with_ai(latency)
             await db.commit()
+            if tracker.calls:
+                ai_usage.log_line(f"attempt={attempt.id}", tracker)
             return attempt
         attempt.capture_quality_status = "ok"
 
-        # ---- Gates B/C: step extraction (vision) ----
+        # ---- Hybrid RapidOCR unchanged-page shortcut (auto-capture only; never when child tapped Check / fresh=1) ----
+        prev_meta = (prev_attempt.latency_ms_breakdown or {}) if prev_attempt else {}
+        prev_ocr_lines = (
+            prev_meta.get("ocr_lines")
+            if prev_attempt and prev_attempt.status == "complete" and prev_attempt.student_state != "ambiguous"
+            and prev_attempt.recognized_steps and prev_meta.get("verified_by")
+            else None
+        )
+        can_local_shortcut = (
+            settings.practice_hybrid_ocr_enabled
+            and not bool(initial_meta.get("fresh"))
+            and isinstance(prev_ocr_lines, list)
+            and bool(prev_ocr_lines)
+        )
+        if can_local_shortcut:
+            ocr_pass = await hybrid_ocr.run_local_ocr(
+                image_bgr, timeout_sec=settings.practice_hybrid_ocr_timeout_sec,
+            )
+            if ocr_pass is not None:
+                latency["local_ocr_ms"] = ocr_pass.elapsed_ms
+                curr_ocr_lines = [r.text for r in ocr_pass.rows]
+                latency["ocr_lines"] = curr_ocr_lines
+                if (
+                    hybrid_ocr.can_shortcut_ocr_pass(ocr_pass)
+                    and hybrid_ocr.same_written_steps(curr_ocr_lines, prev_ocr_lines)
+                ):
+                    # Copy prior steps WITHOUT any old mistake mark (photo position may have shifted),
+                    # and re-ground bboxes onto THIS capture's OCR rows.
+                    carried_steps = []
+                    for s in prev_attempt.recognized_steps:
+                        item = {k: v for k, v in s.items() if k not in ("mark", "bbox", "bbox_grounded", "bbox_level")}
+                        carried_steps.append(item)
+                    carried_ext = {"steps": carried_steps}
+                    hybrid_ocr.attach_grounded_boxes(carried_ext, ocr_pass)
+                    attempt.recognized_steps = carried_ext["steps"]
+                    attempt.recognition_confidence = prev_attempt.recognition_confidence
+                    attempt.diagram_context = prev_attempt.diagram_context
+                    attempt.validation_status = prev_attempt.validation_status
+                    keep = prev_attempt.validation_reason_code in {
+                        "non_answer", "no_progress_made", "no_relevant_content",
+                        "insufficient_explanation", "insufficient_information", "off_topic_content",
+                    }
+                    attempt.validation_reason_code = prev_attempt.validation_reason_code if keep else "no_new_work_since_last_capture"
+                    attempt.error_step_index = prev_attempt.error_step_index
+                    attempt.misconception_code = prev_attempt.misconception_code
+                    attempt.student_state = prev_attempt.student_state
+                    attempt.hint_level = prev_attempt.hint_level
+                    attempt.hint_text = prev_attempt.hint_text
+                    attempt.hint_hash = prev_attempt.hint_hash
+                    attempt.gate_d_result = prev_attempt.gate_d_result
+                    attempt.status = "complete"
+                    latency["hybrid_shortcut"] = "unchanged_ocr"
+                    latency["verified_by"] = prev_meta.get("verified_by")
+                    attempt.latency_ms_breakdown = _with_ai(latency)
+                    await db.commit()
+                    await db.refresh(attempt)
+                    if tracker.calls:
+                        ai_usage.log_line(f"attempt={attempt.id}", tracker)
+                    return attempt
+
+        # ---- Gates B/C: step extraction (vision) + parallel local RapidOCR + overlapped blind read ----
         t0 = _time.monotonic()
-        # The magnified halves triple the image cost of a read, and most photos do not need them: read plainly first and add the halves
-        # only when that reading is not clean (see below).
-        extraction = await practice_engine.extract_steps(
-            image_bgr, question_text, settings.openai_api_key or "", subject=question.subject,
+        extract_coro = practice_engine.extract_steps(
+            image_bgr, question_text, chat_api_key, subject=question.subject,
             model=settings.practice_vision_model, zoom=False,
         )
-        latency["gate_bc_ms"] = round((_time.monotonic() - t0) * 1000, 1)
+        # Launch the blind second read speculatively alongside extraction ONLY when numeric work is
+        # expected (math/science subjects, numeric/algebraic domain, or a question containing digits).
+        # Prose questions (e.g. English grammar) skip the wasted speculative call; if the child writes
+        # digits anyway, verify_steps still performs the blind read cleanly.
+        subj_key = _normalize_subject_key(question.subject)
+        domain_key = (getattr(question, "answer_domain", "") or "").strip().lower()
+        expect_numbers = (
+            subj_key in ("math", "physics", "chemistry")
+            or domain_key in ("numeric", "algebraic")
+            or any(ch.isdigit() for ch in question_text)
+        )
+        blind_task: asyncio.Task | None = None
+        if chat_api_key and expect_numbers:
+            blind_task = asyncio.create_task(
+                practice_engine.blind_page_read(image_bgr, chat_api_key, settings.practice_verify_model)
+            )
+        try:
+            if settings.practice_hybrid_ocr_enabled and not can_local_shortcut:
+                extraction, ocr_pass = await asyncio.gather(
+                    extract_coro,
+                    hybrid_ocr.run_local_ocr(image_bgr, timeout_sec=settings.practice_hybrid_ocr_timeout_sec),
+                )
+                if ocr_pass is not None:
+                    latency["local_ocr_ms"] = ocr_pass.elapsed_ms
+                    latency["ocr_lines"] = [r.text for r in ocr_pass.rows]
+            else:
+                extraction = await extract_coro
+            latency["gate_bc_ms"] = round((_time.monotonic() - t0) * 1000, 1)
 
-        # The AI service itself is down (no credits, bad key, outage): say so, rather than blaming the child's handwriting.
-        if extraction.get("empty_reason") == "error" and is_ai_down(extraction.get("error")):
-            attempt.status = "failed"
-            attempt.error_message = "ai_resting"
-            await db.commit()
-            return attempt
+            # The AI service itself is down (no credits, bad key, outage): say so, rather than blaming the child's handwriting.
+            if extraction.get("empty_reason") == "error" and is_ai_down(extraction.get("error")):
+                attempt.status = "failed"
+                attempt.error_message = "ai_resting"
+                attempt.latency_ms_breakdown = _with_ai(latency)
+                await db.commit()
+                if tracker.calls:
+                    ai_usage.log_line(f"attempt={attempt.id}", tracker)
+                return attempt
 
-        # The vision model's own bbox guess is frequently imprecise (spatial
-        # grounding is a known weak point for these models, unlike reading
-        # the text itself) — snap each one to the actual ink found nearby
-        # before it's stored, so the mistake-circle the student sees later
-        # actually lands on their handwriting (reported 2026-09-24).
-        for step in extraction["steps"]:
-            if step.get("bbox"):
-                step["bbox"] = practice_engine.refine_bbox(image_bgr, step["bbox"])
-        # A second, blind reading of every step with numbers: the first one knew the question and may have written the answer it expected.
-        extraction = await practice_engine.verify_steps(image_bgr, extraction, settings.openai_api_key or "", model=settings.practice_verify_model)
-        if settings.practice_vision_zoom and (extraction.get("overall_confidence", 0.0) < 0.6 or not extraction["steps"] or extraction.get("steps_disagreed")) \
-                and extraction.get("empty_reason") != "error":
+            # Attach pixel-grounded RapidOCR boxes before refine_bbox; skip refine_bbox on grounded boxes
+            # (refine_bbox expands tight boxes into neighbouring lines).
+            if settings.practice_hybrid_ocr_enabled and ocr_pass is not None and extraction.get("steps"):
+                grounded_count = hybrid_ocr.attach_grounded_boxes(extraction, ocr_pass)
+                if grounded_count:
+                    latency["ocr_grounded_steps"] = grounded_count
+            for step in extraction["steps"]:
+                if step.get("bbox") and not step.get("bbox_grounded"):
+                    step["bbox"] = practice_engine.refine_bbox(image_bgr, step["bbox"])
+
+            # Blind second reader: if RapidOCR independently confirms every step row-by-row at high confidence,
+            # cancel the speculative model blind read and skip waiting on it. Otherwise consume the overlapped task.
+            t_ver = _time.monotonic()
+            if settings.practice_hybrid_ocr_enabled and hybrid_ocr.verify_with_local_ocr(extraction, ocr_pass):
+                latency["verified_by"] = ocr_pass.engine if ocr_pass else "local_ocr"
+            else:
+                extraction = await practice_engine.verify_steps(
+                    image_bgr, extraction, chat_api_key, model=settings.practice_verify_model,
+                    blind_task=blind_task,
+                )
+            latency["verify_ms"] = round((_time.monotonic() - t_ver) * 1000, 1)
+        finally:
+            if blind_task is not None and not blind_task.done():
+                blind_task.cancel()
+                try:
+                    await blind_task
+                except BaseException:
+                    pass
+
+        # Refresh station rotation TTL ONLY on verified numeric reads (never on unverified prose
+        # confidence alone, so a mis-oriented prose page cannot endlessly renew a stale turn).
+        if extraction.get("steps") and all(s.get("verified") for s in extraction["steps"]):
+            practice_engine.refresh_station_rotation(station_cache_key, orient_deg, pre_orient_bgr)
+
+        # Only attempt zoomed halves when the photo is actually large enough to split into halves
+        # (short side >= 1100 px). Reuse already-fetched blind_lines from the same image when available.
+        if (
+            settings.practice_vision_zoom
+            and (extraction.get("overall_confidence", 0.0) < 0.6 or not extraction["steps"] or extraction.get("steps_disagreed"))
+            and extraction.get("empty_reason") != "error"
+            and practice_engine.zoom_halves(image_bgr)
+        ):
+            prior_blind = extraction.get("blind_lines")
             zoomed = await practice_engine.extract_steps(
-                image_bgr, question_text, settings.openai_api_key or "", subject=question.subject,
+                image_bgr, question_text, chat_api_key, subject=question.subject,
                 model=settings.practice_vision_model, zoom=True,
             )
             if zoomed["steps"]:
+                if settings.practice_hybrid_ocr_enabled and ocr_pass is not None:
+                    hybrid_ocr.attach_grounded_boxes(zoomed, ocr_pass)
                 for step in zoomed["steps"]:
-                    if step.get("bbox"):
+                    if step.get("bbox") and not step.get("bbox_grounded"):
                         step["bbox"] = practice_engine.refine_bbox(image_bgr, step["bbox"])
-                zoomed = await practice_engine.verify_steps(image_bgr, zoomed, settings.openai_api_key or "", model=settings.practice_verify_model)
+                zoom_local_verified = bool(
+                    settings.practice_hybrid_ocr_enabled and hybrid_ocr.verify_with_local_ocr(zoomed, ocr_pass)
+                )
+                if not zoom_local_verified:
+                    zoomed = await practice_engine.verify_steps(
+                        image_bgr, zoomed, chat_api_key, model=settings.practice_verify_model,
+                        blind_lines=prior_blind if prior_blind else None,
+                    )
                 if not zoomed.get("steps_disagreed") and zoomed.get("overall_confidence", 0.0) >= extraction.get("overall_confidence", 0.0):
                     extraction = zoomed
+                    # Keep verified_by strictly in sync with the winning zoomed extraction so a later
+                    # capture never shortcuts based on stale pre-zoom local OCR agreement.
+                    if zoom_local_verified:
+                        latency["verified_by"] = ocr_pass.engine if ocr_pass else "local_ocr"
+                    else:
+                        latency.pop("verified_by", None)
         turned_from = image_bgr
-        extraction, image_bgr = await _retry_turned(image_bgr, extraction, question_text, question.subject, settings)
+        extraction, image_bgr = await _retry_turned(
+            image_bgr, extraction, question_text, question.subject, settings,
+            cache_key=station_cache_key, base_deg=orient_deg, raw_image=pre_orient_bgr,
+        )
         if image_bgr is not turned_from:     # keep the photo the child sees, and the circle drawn on it, the same turned way
-            ok, buf = cv2.imencode(".jpg", image_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            if ok:
+            # Boxes from the pre-turn image no longer align; clear grounded flag so marking re-grounds on the stored turned image.
+            for step in extraction.get("steps") or []:
+                step.pop("bbox_grounded", None)
+                step.pop("bbox_level", None)
+            latency.pop("ocr_lines", None)
+            latency.pop("verified_by", None)
+            jpeg_bytes = await asyncio.to_thread(_encode_stored_jpeg, image_bgr)
+            if jpeg_bytes:
                 try:
-                    await storage_service.save_practice_attempt_image(attempt.session_id, str(attempt.id), buf.tobytes())
+                    old_path = attempt.image_path
+                    new_path = await storage_service.save_practice_attempt_image(
+                        attempt.session_id, str(attempt.id), jpeg_bytes,
+                    )
+                    attempt.image_path = new_path
+                    # Commit new path BEFORE deleting the replaced file so /photo and crash recovery never 404.
+                    await db.commit()
+                    if old_path and old_path != new_path:
+                        await storage_service.delete_blob(old_path)
                 except Exception as exc:
                     logger.warning("Practice attempt %s: failed to save turned image: %s", attempt_id, exc)
 
@@ -1798,14 +2202,18 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
         attempt.status = "complete"
         attempt.latency_ms_breakdown = _with_ai(latency)
         await db.commit()
+        if tracker.calls:
+            ai_usage.log_line(f"attempt={attempt.id}", tracker)
+        from app.services import attempt_events
+
+        attempt_events.notify(attempt.id)
         return attempt
 
     attempt.recognized_steps = extraction["steps"]
     attempt.recognition_confidence = extraction["overall_confidence"]
     attempt.diagram_context = extraction.get("diagram_context")
 
-    # Previous step for Gate D's consecutive-transformation check: the last
-    # attempt's last recognized step, if this question has been attempted before.
+    # Reload prev_attempt fresh from DB in case a concurrent earlier attempt finished while extraction ran.
     prev_attempt = (
         await db.execute(
             select(PracticeAttempt)
@@ -1816,48 +2224,28 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
             )
             .order_by(PracticeAttempt.attempt_no.desc())
             .limit(1)
+            .execution_options(populate_existing=True)
         )
     ).scalars().first()
     prev_step_text = prev_attempt.recognized_steps[-1].get("text") if prev_attempt and prev_attempt.recognized_steps else None
 
-    # Near-duplicate guard: with a station auto-capturing every 10-20s, a
-    # capture can easily land before the student has written anything new
-    # since the last one — same page, same mistake, just re-photographed.
-    # Running full Gates D-H on that isn't a fresh independent failed
-    # attempt, and counting it toward the escalation streak was exactly how
-    # a single unresolved mistake burned through all 4 hint levels and hit
-    # "get your teacher" inside a minute (caught 2026-09-11 from real Pi
-    # usage — 10 consecutive identical-cause captures in ~30s). If nothing
-    # meaningfully changed, carry the previous result forward unchanged
-    # instead of re-litigating it — cheaper too, skips a vision-model-priced
-    # validation call for no new information.
+    # Near-duplicate guard: require exact digits, signs, symbols and words on math lines so fixing
+    # "x = 6" -> "x = 5", "12 - 5" -> "12 + 5", "sin 30" -> "cos 30", or "x = -4" -> "x = 4"
+    # is never carried forward as the old mistake. Pure-prose lines still allow small OCR spelling jitter.
     def _normalize(steps: list[dict]) -> str:
-        # Alphanumeric content only — real handwriting recognition can vary
-        # call-to-call on spacing/punctuation ("23+48=61" vs "23 + 48 = 61")
-        # even when it's genuinely the same photographed work, so an exact
-        # string match would under-detect duplicates. This still requires
-        # the actual digits/letters to match, just not their formatting.
         joined = " ".join(s.get("text", "") for s in steps)
         return re.sub(r"[^a-z0-9]+", "", joined.lower())
 
-    def _same_writing(a: str, b: str) -> bool:
-        # The camera misreads the same handwriting a little differently each time ("I dont know" / "I dont lcnow"), so equal
-        # enough counts: an unchanged page must not be graded, hinted and spoken about again.
-        import difflib
-        return bool(a) and bool(b) and (a == b or difflib.SequenceMatcher(None, a, b).ratio() >= 0.88)
-
-    # A reply to guidance ("I don't know" again, to the follow-up question) looks like unchanged writing but is a NEW try: when the page
-    # really changed (or the child asked to check) and the last result was guidance, it is never carried forward.
-    # Only a reply of the "I don't know" kind counts again when the page is unchanged. The same WRONG answer shown again (3 + 11, then 3 + 11)
-    # is not a new try: every tap of Check used to climb a hint level and reveal the answer within four taps, with nothing new written.
-    replying = bool((attempt.latency_ms_breakdown or {}).get("fresh")) and bool(
+    replying = bool(initial_meta.get("fresh")) and bool(
         prev_attempt and prev_attempt.hint_text and prev_attempt.student_state in ("stuck", "misconception")
     ) and is_non_answer([x.get("text", "") for x in extraction["steps"]])
     # An earlier look that never produced a verdict ("ambiguous": unreadable, or two readings disagreed) has nothing to carry forward: the same
     # writing read properly this time must be graded, not given the old "no result".
     if (prev_attempt and prev_attempt.recognized_steps and prev_attempt.status == "complete" and not replying
             and prev_attempt.student_state != "ambiguous"):
-        if _same_writing(_normalize(extraction["steps"]), _normalize(prev_attempt.recognized_steps)):
+        curr_step_texts = [s.get("text", "") for s in extraction["steps"]]
+        prev_step_texts = [s.get("text", "") for s in prev_attempt.recognized_steps]
+        if hybrid_ocr.same_written_steps(curr_step_texts, prev_step_texts):
             attempt.validation_status = prev_attempt.validation_status
             # Keep what the result MEANT when it was "nothing to credit yet" or "I don't know": the screen words those differently
             # from real progress, and "no new work" would turn them back into "Looking good".
@@ -1875,6 +2263,8 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
             attempt.latency_ms_breakdown = _with_ai(latency)
             await db.commit()
             await db.refresh(attempt)
+            if tracker.calls:
+                ai_usage.log_line(f"attempt={attempt.id}", tracker)
             return attempt
 
     # help_streak = how many consecutive prior attempts on this question were
@@ -1909,7 +2299,11 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
     # ---- Gate D: deterministic check ----
     t0 = _time.monotonic()
     step_texts = [s.get("text", "") for s in extraction["steps"]]
-    gate_d_result = run_gate_d(step_texts, prev_step_text)
+    # Fresh writing is being graded now: cancel any older in-flight background mark_task
+    # for this station (ordered by monotonic attempt_seq, which works across question changes).
+    _cancel_station_mark(station_cache_key, before_seq=attempt_seq)
+
+    gate_d_result = run_gate_d(step_texts, prev_step_text, question_text=question_text)
     latency["gate_d_ms"] = round((_time.monotonic() - t0) * 1000, 1)
     attempt.gate_d_result = gate_d_result
 
@@ -1928,7 +2322,7 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
         question, extraction["steps"], gate_d_result,
         ollama_base_url=settings.ollama_base_url,
         ollama_model=settings.ollama_brain_model,
-        openai_api_key=settings.openai_api_key or "",
+        openai_api_key=chat_api_key,
         local_enabled=settings.practice_local_llm_enabled,
         diagram_context=attempt.diagram_context,
         grade_band=misconception_library.grade_band(grade_num),
@@ -1947,22 +2341,22 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
         t0 = _time.monotonic()
         step = extraction["steps"][bad]
         reread = await practice_engine.reread_step(
-            image_bgr, step["bbox"], question_text, step.get("text", ""), settings.openai_api_key or "",
+            image_bgr, step["bbox"], question_text, step.get("text", ""), chat_api_key,
             model=settings.practice_vision_model,
         )
-        if reread and reread[1] >= 0.6 and _normalize([{"text": reread[0]}]) != _normalize([step]):
+        if reread and reread[1] >= 0.6 and not hybrid_ocr.same_line_text(reread[0], step.get("text", "")):
             logger.info("Practice attempt %s: step %d re-read %r -> %r, grading again", attempt_id, bad, step.get("text"), reread[0])
             step["first_reading"] = step.get("text")
             step["text"] = reread[0]
             attempt.recognized_steps = extraction["steps"]
             flag_modified(attempt, "recognized_steps")  # the step dict changed in place; tell the JSON column
-            gate_d_result = run_gate_d([s.get("text", "") for s in extraction["steps"]], prev_step_text)
+            gate_d_result = run_gate_d([s.get("text", "") for s in extraction["steps"]], prev_step_text, question_text=question_text)
             attempt.gate_d_result = gate_d_result
             validation = await validate_step(
                 question, extraction["steps"], gate_d_result,
                 ollama_base_url=settings.ollama_base_url,
                 ollama_model=settings.ollama_brain_model,
-                openai_api_key=settings.openai_api_key or "",
+                openai_api_key=chat_api_key,
                 local_enabled=settings.practice_local_llm_enabled,
                 diagram_context=attempt.diagram_context,
                 grade_band=misconception_library.grade_band(grade_num),
@@ -2024,12 +2418,14 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
     turned: dict = {}
     mbad = attempt.error_step_index
     if (settings.practice_mark_mistakes and input_type == "image" and tutored and mbad is not None and 0 <= mbad < len(extraction["steps"])
-            and extraction["steps"][mbad].get("bbox") and settings.openai_api_key):
-        # Started now and awaited after the tutor's reply, so circling the mistake adds no waiting of its own.
+            and extraction["steps"][mbad].get("bbox") and chat_api_key):
+        # Started now and registered immediately (before tutor.respond) so a newer attempt can cancel it cleanly.
         mark_task = asyncio.create_task(_mark_mistake(image_bgr, dict(extraction["steps"][mbad]), question, validation,
-                                                      settings.openai_api_key, settings.practice_aux_vision_model,
+                                                      chat_api_key, settings.practice_aux_vision_model,
                                                       steps=[dict(x) for x in extraction["steps"]], idx=mbad, turned=turned,
-                                                      upright=all(x.get("verified") for x in extraction["steps"])))
+                                                      upright=_is_mark_upright(extraction),
+                                                      use_local_ocr=settings.practice_hybrid_ocr_enabled))
+        _register_station_mark(station_cache_key, attempt_seq, mark_task)
     column_hint = validation.get("column_hint")
     if (
         column_hint and input_type == "image" and image_bgr is not None
@@ -2061,7 +2457,7 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
                 kind = str(validation.get("misconception_code") or validation.get("reason_code") or validation.get("validation_status") or "a mistake").replace("_", " ")
                 found = f"line {mbad + 1} ({extraction['steps'][mbad].get('text', '')!r}): {kind}"
             await tutor.respond(db, attempt, question, written, round_no, owner, attempt_session.grade if attempt_session else None,
-                                earlier, settings.openai_api_key or "", still_stuck=non_answer, mistake=found)
+                                earlier, chat_api_key, still_stuck=non_answer, mistake=found)
             latency["tutor_ms"] = round((_time.monotonic() - t0) * 1000, 1)
 
     # Productive-struggle step: on the student's FIRST genuine mistake on
@@ -2084,7 +2480,7 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
             question, error_step_text, grade=grade_num,
             ollama_base_url=settings.ollama_base_url,
             ollama_model=settings.ollama_brain_model,
-            openai_api_key=settings.openai_api_key or "",
+            openai_api_key=chat_api_key,
             local_enabled=settings.practice_local_llm_enabled,
         )
         counter_question_ok = False
@@ -2093,7 +2489,7 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
                 question, cq["counter_question"],
                 ollama_base_url=settings.ollama_base_url,
                 ollama_model=settings.ollama_brain_model,
-                openai_api_key=settings.openai_api_key or "",
+                openai_api_key=chat_api_key,
                 local_enabled=settings.practice_local_llm_enabled,
             )
             counter_question_ok = not leaked
@@ -2112,7 +2508,7 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
                 question, hint_level, validation, grade=grade_num,
                 ollama_base_url=settings.ollama_base_url,
                 ollama_model=settings.ollama_brain_model,
-                openai_api_key=settings.openai_api_key or "",
+                openai_api_key=chat_api_key,
                 local_enabled=settings.practice_local_llm_enabled,
             )
             attempt.hint_text = hint_text
@@ -2124,7 +2520,7 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
             question, hint_level, validation, grade=grade_num,
             ollama_base_url=settings.ollama_base_url,
             ollama_model=settings.ollama_brain_model,
-            openai_api_key=settings.openai_api_key or "",
+            openai_api_key=chat_api_key,
             local_enabled=settings.practice_local_llm_enabled,
         )
         latency["gate_g_ms"] = round((_time.monotonic() - t0) * 1000, 1)
@@ -2149,16 +2545,27 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession) -> PracticeAt
         else:
             prev_attempt.post_hint_outcome = "still_stuck"
 
+    if mark_task is None:
+        latency["mark_done"] = True
     attempt.latency_ms_breakdown = _with_ai(latency)
     attempt.status = "complete"
     await db.commit()
     await db.refresh(attempt)
+    from app.services import attempt_events
+
+    attempt_events.notify(attempt.id)
     if mark_task is None and tracker.calls:
         ai_usage.log_line(f"attempt={attempt.id}", tracker)
     if mark_task is not None:
-        # The circle takes many AI calls and must not hold the child's answer back (or the database): the result is saved now, and the circle
-        # is attached a little later by its own task. The screen already polls the attempt, so it appears when it is ready.
-        asyncio.create_task(_attach_mark(attempt.id, str(attempt.session_id), mark_task, turned, mbad, extraction["steps"], tracker))
+        # The circle takes extra AI calls and must not hold the child's answer back (or the database):
+        # _attach_mark itself is NOT cancelled on supersession (only mark_task is), so mark_done=True
+        # and ai_usage logging are always recorded even if a newer attempt supersedes this mark.
+        asyncio.create_task(
+            _attach_mark(
+                attempt.id, str(attempt.session_id), mark_task, turned, mbad, extraction["steps"],
+                tracker, station_key=station_cache_key,
+            )
+        )
     if attempt.student_state in ("solved", "revision") and station is not None and station.child_id:
         try:                                    # the long-term record is an extra: grading never fails because of it
             from app.services import learning_record

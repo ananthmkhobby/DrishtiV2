@@ -64,6 +64,15 @@ class Settings(BaseSettings):
 
     # OpenAI — set OPENAI_API_KEY in .env to enable real AI generation.
     openai_api_key: str = ""
+    # Chat/vision provider switch: "openai" (default, live server) | "ollama" (local free vision/text)
+    # | "gemini" (Google AI Studio OpenAI-compatible free tier) | "custom" (requires LLM_BASE_URL).
+    # Moderation, Whisper and TTS stay pinned to OpenAI. Non-OpenAI providers require explicit
+    # LLM_VISION_MODEL and LLM_TEXT_MODEL so a weak local model never silently replaces grading defaults.
+    llm_provider: str = "openai"
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_vision_model: str = ""
+    llm_text_model: str = ""
     # Whisper language hint (ISO-639-1, e.g. "en", "hi", "ta"). Empty = auto-detect.
     # Auto-detect misreads Indian-accented English as Hindi and transcribes it in
     # Devanagari, so homes speaking English should set WHISPER_LANGUAGE=en.
@@ -72,6 +81,10 @@ class Settings(BaseSettings):
     # DEMO: scripted grading with no AI key (see app/demo.py). Honoured only in
     # development/test. Remove with app/demo.py once OPENAI_API_KEY is available.
     demo_mode: bool = False
+    # Read homework frames in memory using the offline handwriting reader.
+    local_homework_scan: bool = False
+    # Requires local scanning. Allow automatic and manual numeric grading.
+    local_homework_grading: bool = False
 
     # Local Ollama for hints and checks, with OpenAI as the fallback.
     ollama_base_url: str = "http://localhost:11434"
@@ -109,6 +122,11 @@ class Settings(BaseSettings):
     practice_vision_zoom: bool = True
     # Circle the exact wrong number or sign on the child's photo (two extra vision calls per mistake; run beside the tutor reply).
     practice_mark_mistakes: bool = True
+    # Hybrid offline OCR (RapidOCR) in the live practice loop: runs in parallel with extraction to verify
+    # digits/signs locally (skipping the blind gpt-4o full-page read) and supplies grounded pixel boxes for
+    # mistake circling. Falls back to the model whenever RapidOCR is absent, slow, or disagrees.
+    practice_hybrid_ocr_enabled: bool = True
+    practice_hybrid_ocr_timeout_sec: float = 2.0
     # Read-aloud for the lamp (POST /practice-stations/{id}/speech).
     practice_tts_model: str = "gpt-4o-mini-tts"
     practice_tts_voice: str = "nova"
@@ -210,13 +228,44 @@ def get_settings() -> Settings:
 
 
 _INSECURE_JWT_SECRETS = {"change-me-before-production", "test-secret-key-do-not-use-in-production"}
+_VALID_LLM_PROVIDERS = {"openai", "ollama", "gemini", "custom", "claude-cli", "codex-cli"}
 
 
 def validate_runtime_settings(settings: Settings) -> None:
-    """Refuse to boot a non-dev/test deployment with unsafe auth config."""
+    """Refuse to boot with invalid LLM provider config or unsafe non-dev/test auth config."""
+    from urllib.parse import urlparse
+
+    provider = (settings.llm_provider or "openai").strip().lower()
+    if provider not in _VALID_LLM_PROVIDERS:
+        raise RuntimeError(f"Unsafe configuration: LLM_PROVIDER must be one of {sorted(_VALID_LLM_PROVIDERS)}")
+    if provider in {"claude-cli", "codex-cli"}:
+        if not (settings.is_development or settings.is_test):
+            raise RuntimeError(
+                f"Unsafe configuration: LLM_PROVIDER={provider} is for local development/test only"
+            )
+        if settings.llm_base_url.strip():
+            raise RuntimeError(
+                f"Unsafe configuration: LLM_BASE_URL cannot be set when LLM_PROVIDER={provider}"
+            )
+        from app.cli_llm_adapter import find_cli_binary
+
+        binary = "claude" if provider == "claude-cli" else "codex"
+        if settings.is_development and not find_cli_binary(binary):
+            raise RuntimeError(
+                f"Unsafe configuration: `{binary}` CLI not found on PATH for LLM_PROVIDER={provider}"
+            )
+    if provider == "custom" and not settings.llm_base_url.strip():
+        raise RuntimeError("Unsafe configuration: LLM_BASE_URL must be set when LLM_PROVIDER=custom")
+    if provider == "gemini" and not settings.llm_api_key.strip():
+        raise RuntimeError("Unsafe configuration: LLM_API_KEY must be set when LLM_PROVIDER=gemini")
+    base = settings.llm_base_url.strip()
+    if base and (urlparse(base).hostname or "").lower() != "api.openai.com" and provider != "ollama" and not settings.llm_api_key.strip():
+        raise RuntimeError("Unsafe configuration: LLM_API_KEY must be set when LLM_BASE_URL points to a non-OpenAI host")
     if settings.is_development or settings.is_test:
         return
     problems = []
+    if provider == "ollama":
+        problems.append("LLM_PROVIDER=ollama is not allowed in staging/production")
     if settings.skip_auth:
         problems.append("SKIP_AUTH must be false outside development/test")
     if settings.jwt_secret_key in _INSECURE_JWT_SECRETS or len(settings.jwt_secret_key) < 32:

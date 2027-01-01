@@ -41,7 +41,7 @@ around, meet invented "people of Bengaluru", and (with both parents' approval) m
 cd backend
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[ai,dev]"
 cp .env.example .env
 ```
 
@@ -80,8 +80,34 @@ cd backend
 python scripts/seed_demo.py     # builds demo.db with a demo family, no AI key needed
 ```
 
-Run the backend against it with `DATABASE_URL=sqlite+aiosqlite:///./demo.db`. Demo parent login is
-`demo@drishti.local` / `demo-password`.
+For the seeded family set `DATABASE_URL=sqlite+aiosqlite:///./demo.db`, `SKIP_AUTH=false` and
+`DEMO_MODE=true` in the backend environment and restart the API. Sign in as
+`demo@drishti.local` / `demo-password`. Under **Devices**, choose **Use this tablet for my children**,
+then open the kids' screen. Running the seed script again resets the demo family's work.
+
+### Try local handwriting recognition and grading
+
+Set `LOCAL_HOMEWORK_SCAN=true` in the backend environment and restart the API. This applies to all
+homework stations on that server and takes precedence over scripted demo grading. Choose **Ben**
+(demo PIN `1234`), then **Homework** and **Times tables 2, 5 and 10**. On localhost or HTTPS, select
+**Start camera**. With scanning alone, tap **Scan page** to preview a transcription and confidence
+for each line. These previews do not count as tries.
+
+Set `LOCAL_HOMEWORK_GRADING=true` as well to enable local grading. Restart the API after changing
+either setting. For questions with numeric keys, **Auto scan & grade** is selected by default.
+
+- Show one final number, fraction or complete equation in good light. After the page settles, the
+  app waits for two matching, confident reads before checking the answer. Keep other writing out of view.
+- After a wrong answer, show a correction. Each distinct numeric value counts once per question in
+  automatic mode, even if the camera restarts. A correct answer updates progress and stops the camera.
+- **Next question** resumes automatic reading after a correct automatic check. If two questions have
+  the same answer, show the full new equation or use manual mode. Hiding the tab stops the camera.
+- Turn off **Auto scan & grade** to use **Scan page**, edit the final line and select **Check answer**.
+  Use this if the reader struggles with handwriting or the page has several lines.
+
+Frames go to the local API for offline recognition. No photos are saved or sent to cloud AI.
+The server records submitted answers and results locally and checks final values only. Questions
+without a supported numeric key remain scan-only. Turn both flags off to restore the usual live coach.
 
 ## Configuration
 

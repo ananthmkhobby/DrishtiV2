@@ -37,7 +37,7 @@ from app.config import Settings, get_settings
 from app.data.coach_cards import card_for
 from app.homework_text import guess_meta, non_homework_reason, pdf_text, split_questions
 from app.school_note import parse_note, task_title
-from app.services import personalise, practice_service
+from app.services import local_grading, personalise, practice_service
 from app.services.misconception_library import parse_grade
 from app.uploads import read_limited
 from app.security import (
@@ -420,8 +420,10 @@ async def add_concept(body: ConceptIn, db: DB, p: AnyPrincipal, tid: CurrentGuar
     if demo.enabled(settings):  # DEMO
         lesson, drafted = demo.sample_lesson(body.subject, body.topic), demo.sample_questions(body.subject, body.topic, body.count)  # DEMO
     else:
+        from app import llm_client
+
         lesson, drafted = await practice_service.generate_concept(
-            body.subject, body.topic, parse_grade(grade), body.count, settings.openai_api_key or "",
+            body.subject, body.topic, parse_grade(grade), body.count, llm_client.effective_chat_api_key(settings),
         )
     if not drafted:
         raise ACIError("GENERATION_FAILED", "Couldn't write that lesson right now. Try again in a moment.", 502)
@@ -445,10 +447,14 @@ async def add_concept(body: ConceptIn, db: DB, p: AnyPrincipal, tid: CurrentGuar
 
 async def _scan_photo(data: bytes, settings: Settings, subject: str | None = None):
     """A photographed worksheet -> its text, by the same offline-first reader the buddy uses (AI only for hard lines)."""
+    from app import llm_client
     from app.ocr import scan_pipeline as scan
 
     try:
-        return await scan.scan_page(data, api_key=settings.openai_api_key, model=settings.practice_vision_model, subject=subject)
+        return await scan.scan_page(
+            data, api_key=llm_client.effective_chat_api_key(settings),
+            model=settings.practice_vision_model, subject=subject,
+        )
     except scan.ScanError as exc:
         raise ACIError(exc.code, str(exc), 400) from exc
     except Exception as exc:
@@ -935,7 +941,13 @@ async def _progress_view(db, st: PracticeStation) -> dict:
         cur and after and tries >= after and cur.id not in solved
         and (cur.final_answer or {}).get("text")
     )
+    settings = get_settings()
+    local_grades = settings.local_homework_scan and settings.local_homework_grading
     return {
+        "local_homework_scan": settings.local_homework_scan,
+        "local_homework_grading": local_grades,
+        "can_grade_locally": bool(local_grades and cur and local_grading.can_grade(cur)),
+        "question_done": bool(cur and cur.id in solved),
         "reveal_after": after, "tries": tries, "can_reveal": can_reveal,
         "homework_title": hw.title if hw else None,
         "kind": hw.kind if hw else "homework",
@@ -981,6 +993,8 @@ async def station_explain(station_id: uuid.UUID, body: ExplainIn, db: DB, p: Sta
     "I don't understand": the answer explained again, simpler each time (up to 4 times). Only for a question whose answer has
     already been shown, so the guardian's rule about when answers appear still holds.
     """
+    if settings.local_homework_scan:
+        raise ACIError("SCAN_ONLY", "AI explanations are turned off in local mode.", 409)
     from app import answer_keys
 
     st = await db.get(PracticeStation, station_id)
@@ -995,7 +1009,9 @@ async def station_explain(station_id: uuid.UUID, body: ExplainIn, db: DB, p: Sta
     if len(previous) >= answer_keys.MAX_EXPLANATIONS:
         raise ACIError("ENOUGH", "Still tricky? Ask your parent or teacher to sit with you on this one.", 409)
     child = await db.get(Child, st.child_id) if st.child_id else None
-    text = await answer_keys.explain(q, child.grade if child else None, previous, settings.openai_api_key or "")
+    from app import llm_client
+
+    text = await answer_keys.explain(q, child.grade if child else None, previous, llm_client.effective_chat_api_key(settings))
     if not text:
         raise ACIError("EXPLAIN_FAILED", "I couldn't explain it just now. Try once more.", 502)
     return {"text": text, "level": len(previous) + 1}
@@ -1043,6 +1059,8 @@ async def station_help(station_id: uuid.UUID, db: DB, p: StationAny, body: HelpI
     "Help me" (a tap or a spoken word): guided help for the open question, built on whatever the child last wrote, one round nearer the
     answer each time. The fifth time that help is needed the answer is handed over and the question is marked for revision.
     """
+    if settings.local_homework_scan:
+        raise ACIError("SCAN_ONLY", "Guided help is turned off in local mode.", 409)
     from app import tutor
     from app.schemas.practice import PracticeAttemptResponse
 
@@ -1069,8 +1087,11 @@ async def station_help(station_id: uuid.UUID, db: DB, p: StationAny, body: HelpI
         if said:
             a.validation_reason_code = "spoken_reply"
             a.recognized_steps = [{"text": said, "bbox": None, "confidence": 1.0}]
+        from app import llm_client
+
         await tutor.respond(db, a, q, written, round_no, sess.teacher_id if sess else None, (child.grade if child else None) or (sess.grade if sess else None),
-                            list(dict.fromkeys(x.hint_text for x in prior if x.hint_text and x.validation_reason_code != tutor.CARRIED))[:3], settings.openai_api_key or "", still_stuck=not said, spoken=bool(said))
+                            list(dict.fromkeys(x.hint_text for x in prior if x.hint_text and x.validation_reason_code != tutor.CARRIED))[:3],
+                            llm_client.effective_chat_api_key(settings), still_stuck=not said, spoken=bool(said))
         if a.student_state == "stuck" and said and round_no > tutor.MAX_GUIDED:
             tutor.hand_over(a)       # the fifth try, and still not there
     db.add(a)
@@ -1110,7 +1131,9 @@ async def station_reveal(station_id: uuid.UUID, db: DB, p: StationAny, settings:
     if not (q.final_answer or {}).get("text"):   # no key yet: the AI works out the best answer, from the textbook where there is one
         from app import answer_keys
         sess_row = await db.get(Session, q.session_id)
-        await answer_keys.ensure_key(db, q, sess_row.teacher_id, settings.openai_api_key or "", sess_row.grade)
+        from app import llm_client
+
+        await answer_keys.ensure_key(db, q, sess_row.teacher_id, llm_client.effective_chat_api_key(settings), sess_row.grade)
     text = (q.final_answer or {}).get("text")
     if not text:
         raise ACIError("NO_ANSWER_KEY", "I couldn't work out the answer to this one. Ask your parent or teacher.", 404)

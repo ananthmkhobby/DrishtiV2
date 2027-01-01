@@ -3,7 +3,7 @@ import { MarkedPhoto } from "@/components/MarkedPhoto";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getStationId, getToken, revealAnswer, explainAnswer, setStation } from "@/lib/api";
-import { useCamera } from "@/hooks/useCamera";
+import { LocalNotebook } from "./LocalNotebook";
 import { useLiveCoach } from "@/hooks/useLiveCoach";
 import { Prompter } from "@/components/Prompter";
 import type { StepView } from "@/lib/coach";
@@ -40,7 +40,6 @@ export default function LearnPage() {
 
 /** `stand`: a phone propped up with the front camera on the student and the desk: the phone talks, listens for short commands, and keeps the screen on. */
 function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand: boolean; childId: string | null; onExit: () => void }) {
-  const { videoRef, state, retry, startSample, flip, side } = useCamera(stand ? "user" : "environment");
   // Testing mode: the camera only reads when the child taps Check or says "check". Add ?auto=1 to the address to bring back automatic looking.
   const manual = typeof window === "undefined" || new URLSearchParams(window.location.search).get("auto") !== "1";
   const [started, setStarted] = useState(!stand); // a stand starts after the student presses Start (sound and mic need a tap first)
@@ -50,9 +49,19 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
   const voice = useSpeech({ childId: childId ?? undefined });
   const [shown, setShown] = useState<{ answer: string; steps: string[]; verified?: boolean; note?: string } | null>(null);
   const [explaining, setExplaining] = useState(false);
-  const { coach, mistake, looking, note, reading, frameUrl, progress, error, authLost, askHint, askHelp, checkNow, goNext } = useLiveCoach(stationId, videoRef, state === "ready" && lessonOpen === false && started, { stand, manual, hold: voice.speaking || voice.pending || explaining || !!shown });
-  const wake = useWakeLock(stand && started);
-  const display = useDisplayLink(stationId, stand);   // an optional TV or laptop that shows the question (the phone stays the camera and voice)
+  const { camera, coach, mistake, looking, note, reading, frameUrl, progress, applyProgress, error, authLost, askHint, askHelp, checkNow, goNext } = useLiveCoach(stationId, {
+    practising: lessonOpen === false,
+    started,
+    facing: stand ? "user" : "environment",
+    stand,
+    manual,
+    hold: voice.speaking || voice.pending || explaining || !!shown,
+  });
+  const { videoRef, state, retry, startSample, flip, side } = camera;
+  const standOn = stand && progress?.local_homework_scan === false;
+  const standLayout = stand && progress?.local_homework_scan !== true;
+  const wake = useWakeLock(standOn && started);
+  const display = useDisplayLink(stationId, standOn);   // an optional TV or laptop that shows the question (the phone stays the camera and voice)
   const lastSpoken = useRef("");
   // Each kind of line has its own feeling: questions are clear and friendly, help is gentle, a good result is proud and happy.
   const say = useCallback((text: string, mood: string = "teacher") => { lastSpoken.current = text; voice.speak(speakable(text), mood); }, [voice]);
@@ -61,20 +70,20 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
   // The phone reads each new question aloud, then what the coach finds in the student's work.
   const spokenQ = useRef<string | null>(null);
   useEffect(() => {
-    if (!stand || !started || lessonOpen !== false || !progress?.question_id || spokenQ.current === progress.question_id) return;
+    if (!standOn || !started || lessonOpen !== false || !progress?.question_id || spokenQ.current === progress.question_id) return;
     spokenQ.current = progress.question_id;
     say(questionLine);
-  }, [stand, started, lessonOpen, progress?.question_id, questionLine, say]);
+  }, [standOn, started, lessonOpen, progress?.question_id, questionLine, say]);
   const spokenCoach = useRef("");
   useEffect(() => {
-    if (!stand || !started || !["good", "check", "done", "help", "retake"].includes(coach.tone)) return;
+    if (!standOn || !started || !["good", "check", "done", "help", "retake"].includes(coach.tone)) return;
     // Plain flowing sentences, the way a teacher talks: no labels such as "Here is a hint".
     const stop = (t: string) => (/[.!?]$/.test(t.trim()) ? t.trim() : `${t.trim()}.`);
     const line = [coach.headline, coach.detail, coach.hint, coach.question].filter(Boolean).map((t) => stop(String(t))).join(" ");
     if (line === spokenCoach.current) return;
     spokenCoach.current = line;
     voice.speak(speakable(line), coach.tone === "done" || coach.tone === "good" ? "proud" : "gentle");
-  }, [stand, started, coach, voice]);
+  }, [standOn, started, coach, voice]);
 
   const [revealError, setRevealError] = useState("");
   // Each time the child says "I don't understand", the AI explains again in simpler words. Kept per question; the server gets the earlier ones.
@@ -135,7 +144,7 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
   }, [coach.canAskHint, askHint, askHelp, checkNow, goNext, say, questionLine, onExit, voice, shown, explainSimpler]);
   // While Drishti is guiding (it has just asked a question), what the child says aloud is their answer, not a command.
   const onSpeech = useCallback((text: string) => { if (coach.tone === "check" && coach.hint && !shown) void askHelp(text); }, [coach.tone, coach.hint, shown, askHelp]);
-  const listener = useCommandListener(stand && started && lessonOpen === false, paused, onCommand, voice.speaking || voice.pending, onSpeech);
+  const listener = useCommandListener(standOn && started && lessonOpen === false, paused, onCommand, voice.speaking || voice.pending, onSpeech);
   const lesson = progress?.kind === "concept" ? progress.lesson : null;
 
   useEffect(() => {
@@ -193,7 +202,7 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
     }
   }, [display]);
   useEffect(() => {
-    if (!castView) { claimedFor.current = ""; return; }
+    if (!standOn || !castView) { claimedFor.current = ""; return; }
     const onMsg = (e: MessageEvent) => {
       if (e.origin !== window.location.origin || e.source !== castFrame.current?.contentWindow) return;
       const m = e.data as { type?: string; code?: string };
@@ -203,7 +212,7 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
     };
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
-  }, [castView, display]);
+  }, [standOn, castView, display]);
   const openCamFull = () => { setCamFull(true); void document.documentElement.requestFullscreen?.().catch(() => undefined); };
   const closeCamFull = () => { setCamFull(false); if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined); };
   useEffect(() => {
@@ -217,11 +226,45 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
   const standBar = <StandBar listening={listener.listening} heard={listener.heard} micError={listener.error} paused={paused} onPause={() => setPaused((p) => !p)} onCommand={onCommand} />;
   if (progress?.done && !shown) return <AllDone title={progress.homework_title} total={progress.total} onExit={onExit} />;
 
+  if (lesson && lessonOpen) return <Lesson title={progress?.homework_title ?? null} text={lesson} onReady={() => setLessonOpen(false)} onExit={onExit} />;
+
+  const question = (
+    <div className="rounded-3xl bg-card p-5 ring-1 ring-line">
+      <div className="flex min-h-7 items-center justify-between pr-11 text-sm font-semibold tracking-wide text-muted uppercase">
+        <span className="truncate">{progress?.homework_title ?? "Homework"}</span>
+        {progress && progress.total > 0 && <span className="shrink-0 pl-3">Question {Math.max(progress.position, 1)} of {progress.total}</span>}
+      </div>
+      {progress && progress.total > 0 && (
+        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-paper" aria-hidden>
+          <div className="h-full rounded-full bg-good transition-all" style={{ width: `${(progress.solved / progress.total) * 100}%` }} />
+        </div>
+      )}
+      <p className="mt-3 text-2xl leading-snug font-semibold">{progress?.question_text ?? "Getting your question…"}</p>
+    </div>
+  );
+  if (progress?.local_homework_scan) {
+    if (shown) return (
+      <main className="mx-auto flex h-full max-w-xl flex-col gap-4 p-4">
+        {question}
+        <AnswerCard shown={shown} onNext={next} last={progress.solved >= progress.total - 1} />
+        <button onClick={onExit} className="underline">Stop for now</button>
+      </main>
+    );
+    return (
+      <LocalNotebook stationId={stationId} onExit={onExit}
+        progress={progress} onProgress={applyProgress}
+        onReveal={progress.local_homework_grading && progress.can_reveal ? reveal : undefined}
+        onNext={progress.question_done || progress.total - progress.solved > 1 ? goNext : undefined}
+        onLesson={lesson ? () => setLessonOpen(true) : undefined} error={revealError || error}>
+        {question}
+      </LocalNotebook>
+    );
+  }
+
   const last = !!progress && progress.solved >= progress.total - 1;
   return (
-    <main className={`flex h-full flex-col gap-4 p-4 ${stand ? "overflow-y-auto" : "landscape:flex-row"}`}>
-      {lesson && lessonOpen && <Lesson title={progress?.homework_title ?? null} text={lesson} onReady={() => setLessonOpen(false)} onExit={onExit} />}
-      <div className={`flex flex-col gap-3 ${stand ? "shrink-0" : "min-h-0 flex-[3]"}`}>
+    <main className={`flex h-full flex-col gap-4 p-4 ${standLayout ? "overflow-y-auto" : "landscape:flex-row"}`}>
+      <div className={`flex flex-col gap-3 ${standLayout ? "shrink-0" : "min-h-0 flex-[3]"}`}>
         <div className="rounded-3xl bg-card p-5 ring-1 ring-line">
           <div className="flex min-h-7 items-center justify-between pr-11 text-sm font-semibold tracking-wide text-muted uppercase">
             <span className="truncate">{progress?.homework_title ?? "Homework"}</span>
@@ -234,7 +277,7 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
           )}
           {onBigScreen
             ? <p className="mt-3 text-xl font-semibold text-muted">Showing on the bigger screen. Write your answer on paper.</p>
-            : <p className={`mt-3 leading-snug font-semibold ${stand ? "text-3xl" : "text-2xl"}`}>{progress?.question_text ?? "Getting your question…"}</p>}
+            : <p className={`mt-3 leading-snug font-semibold ${standLayout ? "text-3xl" : "text-2xl"}`}>{progress?.question_text ?? "Getting your question…"}</p>}
         </div>
         {mistake && (
           // Always drawn, so the big screen gets the circled page; the phone itself hides it while the big screen is showing it.
@@ -243,8 +286,8 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
               onImage={(image) => publish("SHOW_MARK", { image, caption: mistake.mark.token ? `Check: ${mistake.mark.token}` : "Check here" })} />
           </div>
         )}
-        <div className={`overflow-hidden bg-ink ${camFull ? "fixed inset-0 z-50" : `relative rounded-3xl ${stand ? (onBigScreen ? "h-[52vh] w-full shrink-0" : "aspect-[4/3] w-full shrink-0") : "min-h-0 flex-1"}`}`}>
-          <video ref={videoRef} playsInline muted className={`h-full w-full ${stand && !camFull ? "object-cover" : "object-contain"}`} />
+        <div className={`overflow-hidden bg-ink ${camFull ? "fixed inset-0 z-50" : `relative rounded-3xl ${standLayout ? (onBigScreen ? "h-[52vh] w-full shrink-0" : "aspect-[4/3] w-full shrink-0") : "min-h-0 flex-1"}`}`}>
+          <video ref={videoRef} playsInline muted className={`h-full w-full ${standLayout && !camFull ? "object-cover" : "object-contain"}`} />
           {looking && <span className="absolute top-3 left-3 flex items-center gap-2 rounded-full bg-ink/70 px-3 py-1 text-sm text-white"><span className="h-2 w-2 animate-pulse rounded-full bg-white" aria-hidden />Reading…</span>}
           {frameUrl && (
             // eslint-disable-next-line @next/next/no-img-element -- a local blob of the frame just sent
@@ -261,26 +304,30 @@ function Learn({ stationId, stand, childId, onExit }: { stationId: string; stand
             <button onClick={flip} aria-label={side === "user" ? "Switch to the back camera" : "Switch to the front camera"}
               className="absolute top-3 left-3 z-10 rounded-full bg-ink/75 px-4 py-2 text-sm font-semibold text-white backdrop-blur active:opacity-80">🔄 Flip camera</button>
           )}
-          {stand && started && !camFull && (
+          {standOn && started && !camFull && (
             <button onClick={enterCast} aria-label="Open cast view for a mirrored TV"
               className="absolute bottom-3 left-3 z-10 rounded-full bg-ink/75 px-4 py-2 text-sm font-semibold text-white backdrop-blur active:opacity-80">📺 Cast view</button>
           )}
-          {castView && (
+          {standOn && castView && (
             <div className="fixed inset-0 z-[60] bg-black">
               <iframe ref={castFrame} src="/tv?embed=1" title="Big screen view" className="h-full w-full border-0" />
               <button onClick={leaveCast} aria-label="Leave cast view"
                 className="absolute right-3 bottom-3 rounded-full bg-white/15 px-4 py-2 text-sm font-semibold text-white/80 backdrop-blur active:opacity-80">✕ Leave cast view</button>
             </div>
           )}
-          {camFull && stand && started && <div className="absolute inset-x-3 bottom-3">{standBar}</div>}
+          {camFull && standOn && started && <div className="absolute inset-x-3 bottom-3">{standBar}</div>}
           {state !== "ready" && <CameraProblem state={state} onRetry={retry} onSample={startSample} />}
         </div>
-        {stand && started && standBar}
+        {standOn && started && standBar}
       </div>
 
       {showRead && <ReadPanel steps={reading} frameUrl={frameUrl} looking={looking} onClose={() => setShowRead(false)} />}
-      <div className={`flex flex-col gap-3 ${stand ? "min-h-[45vh] shrink-0" : "min-h-0 flex-[2]"}`}>
-        {stand && !started ? (
+      <div className={`flex flex-col gap-3 ${standLayout ? "min-h-[45vh] shrink-0" : "min-h-0 flex-[2]"}`}>
+        {stand && !progress ? (
+          <section className="flex min-h-0 flex-1 items-center justify-center rounded-3xl bg-card p-5 text-lg text-muted ring-1 ring-line">
+            Getting your question…
+          </section>
+        ) : standOn && !started ? (
           <StandSetup onStart={() => { setStarted(true); voice.speak("Ready. I will read the first question."); }} onExit={onExit}
             screen={{ claimed: display.status.claimed, connected: display.status.connected, error: display.error, onClaim: display.claim, onCastTv: canPresent ? castToTv : undefined, castTvState, nearby: display.nearby, elsewhere: display.elsewhere, onLookAgain: display.lookAgain, onCast: enterCast, onPick: display.claimNearby }}
             health={{ camera: state === "ready", mic: !listener.supported ? "unsupported" : listener.error === "denied" ? "denied" : "ok", wake: wake.supported ? (wake.active ? "on" : "off") : "unsupported" }} />
@@ -344,7 +391,16 @@ function ReadPanel({ steps, frameUrl, looking, onClose }: { steps: StepView[]; f
   );
 }
 
-function AnswerCard({ shown, onNext, last, explained, explaining, onExplain }: { shown: { answer: string; steps: string[]; verified?: boolean; note?: string }; onNext: () => void; last: boolean; explained: string[]; explaining: boolean; onExplain: () => void }) {
+function AnswerCard({
+  shown, onNext, last, explained = [], explaining = false, onExplain,
+}: {
+  shown: { answer: string; steps: string[]; verified?: boolean; note?: string };
+  onNext: () => void;
+  last: boolean;
+  explained?: string[];
+  explaining?: boolean;
+  onExplain?: () => void;
+}) {
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-3xl bg-card ring-1 ring-line">
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
@@ -361,11 +417,11 @@ function AnswerCard({ shown, onNext, last, explained, explaining, onExplain }: {
         {explained.map((t, i) => (
           <p key={i} className="rounded-2xl bg-[#eceafd] p-4 text-lg"><span className="font-semibold">{i === 0 ? "In other words:" : "Even simpler:"}</span> {t}</p>
         ))}
-        {explained.length < 4 ? (
+        {onExplain && (explained.length < 4 ? (
           <button onClick={onExplain} disabled={explaining} className="h-14 rounded-2xl bg-card text-lg font-semibold text-blue ring-1 ring-blue disabled:opacity-60 active:opacity-80">
             {explaining ? "Thinking…" : explained.length ? "Still not clear? Explain it simpler" : "I don't understand. Explain it simply"}
           </button>
-        ) : <p className="text-muted">Still tricky? That&apos;s okay. Ask your parent or teacher to sit with you on this one.</p>}
+        ) : <p className="text-muted">Still tricky? That&apos;s okay. Ask your parent or teacher to sit with you on this one.</p>)}
         <p className="text-muted">This one is done. Try the next one on your own first. You can do it.</p>
       </div>
       <div className="border-t border-line p-4">
@@ -406,14 +462,14 @@ function AllDone({ title, total, onExit }: { title: string | null; total: number
 
 function CameraProblem({ state, onRetry, onSample }: { state: string; onRetry: () => void; onSample: () => void }) {
   const msg =
-    state === "starting" ? "Starting the camera…"
+    state === "idle" || state === "starting" ? "Starting the camera…"
     : state === "denied" ? "Drishti needs the camera. Allow it in your browser settings, then try again."
     : "No camera found. Open Drishti over https or on localhost.";
   return (
     <div className="absolute inset-0 grid place-items-center bg-ink/90 p-8 text-center text-white">
       <div className="space-y-4">
         <p className="text-xl">{msg}</p>
-        {state !== "starting" && (
+        {state !== "idle" && state !== "starting" && (
           <div className="flex flex-col items-center gap-3">
             <button onClick={onRetry} className="h-14 rounded-2xl bg-white px-8 text-lg font-semibold text-ink">Try again</button>
             <button onClick={onSample} className="text-white/80 underline">Try it with a sample notebook</button>

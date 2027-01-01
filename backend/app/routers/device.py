@@ -222,10 +222,10 @@ async def speech(station_id: uuid.UUID, body: SpeechIn, p: StationAny, settings:
     key = f"{settings.practice_tts_model}|{settings.practice_tts_voice}|{body.text}"
     pcm = _speech_cache.get(key)
     if pcm is None:
-        from openai import AsyncOpenAI
+        from app import llm_client
 
         try:
-            resp = await AsyncOpenAI(api_key=settings.openai_api_key).audio.speech.create(
+            resp = await llm_client.get_openai_client(settings.openai_api_key, settings=settings).audio.speech.create(
                 model=settings.practice_tts_model, voice=settings.practice_tts_voice, input=body.text,
                 response_format="pcm", timeout=20,
             )

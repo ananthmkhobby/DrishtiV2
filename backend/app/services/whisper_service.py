@@ -245,11 +245,11 @@ async def transcribe(
         return TranscriptResult(text="", segments=[], language="en", duration_sec=0)
 
     try:
-        from openai import AsyncOpenAI
+        from app import llm_client
+
+        client = llm_client.get_openai_client(api_key)
     except ImportError as exc:
         raise RuntimeError("openai package not installed") from exc
-
-    client = AsyncOpenAI(api_key=api_key)
 
     audio_file = (filename, io.BytesIO(audio_data), _mime_for(filename))
 

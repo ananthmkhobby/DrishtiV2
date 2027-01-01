@@ -9,6 +9,7 @@
     "start": "next start",
     "start:mobile": "NODE_ENV=production node server.js",
     "lint": "eslint",
+    "check:homework": "node --experimental-strip-types --test scripts/check-homework.mts",
     "check:voice": "node --experimental-strip-types scripts/check-voice-commands.mts",
     "check:stand": "node --experimental-strip-types scripts/check-stand-commands.mts"
   },

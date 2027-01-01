@@ -11,6 +11,8 @@ const nextConfig: NextConfig = {
     // ngrok tunnels — the wildcard covers any xxxx.ngrok-free.app domain
     "*.ngrok-free.app",
     "*.ngrok.io",
+    // Tailscale HTTPS addresses (<machine>.<tailnet>.ts.net)
+    "*.*.ts.net",
     // Cloudflare quick tunnels (a phone reaching this dev server over https)
     "*.trycloudflare.com",
   ],

@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, buddyChat, buddyMaterial, type BuddyMode, type BuddyMsg, type Child, type ScanLine } from "@/lib/api";
+import { shrinkImageFile } from "@/lib/notebook";
 import { Buddy, type Mood } from "@/components/Buddy";
 import { useListen, useSpeech } from "@/hooks/useVoice";
 import { setMuted } from "@/lib/sound";
@@ -169,7 +170,8 @@ export function BuddyRoom({ child, session, onHomework, onExit, onLocked }: {
     voice.stop();
     setBusy(true); setMood("thinking"); setReply("Let me take a look…"); setChips([]);
     try {
-      const { text: t, scan } = await buddyMaterial(child.id, f);
+      const compact = await shrinkImageFile(f);
+      const { text: t, scan } = await buddyMaterial(child.id, compact);
       setMaterial(t);
       setRead(scan?.lines ?? []);
       setSaid("");

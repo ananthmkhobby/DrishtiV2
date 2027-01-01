@@ -55,7 +55,9 @@ async def post_quest(child_id: uuid.UUID, db: DB, p: AnyPrincipal):
     """Today's Street Quest: a short mystery told across four places, offered like an order. One a day."""
     child = await _kid(db, child_id, p)
     await _limit(child_id)
-    return await engine.start_quest(db, child, get_settings().openai_api_key or "")
+    from app import llm_client
+
+    return await engine.start_quest(db, child, llm_client.effective_chat_api_key(get_settings()))
 
 
 @router.post("/kid/children/{child_id}/jobs/{job_id}/accept")

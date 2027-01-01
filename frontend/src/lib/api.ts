@@ -39,7 +39,7 @@ async function request<T>(kind: TokenKind | null, path: string, init: RequestIni
   const token = kind ? getToken(kind) : null;
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
+  if (init.body && !(init.body instanceof FormData) && !(init.body instanceof Blob)) headers.set("Content-Type", "application/json");
 
   const res = await fetch(`${BASE}${path}`, { ...init, headers });
   if (!res.ok) {
@@ -130,9 +130,14 @@ export interface Attempt {
   counter_question: string | null;
   explanation_outcome: string | null;
   hint_text: string | null;
+  latency_ms_breakdown?: { mark_done?: boolean; [k: string]: unknown } | null;
 }
 
 export interface Progress {
+  local_homework_scan: boolean;
+  local_homework_grading: boolean;
+  can_grade_locally: boolean;
+  question_done: boolean;
   homework_title: string | null;
   kind: TaskKind;
   lesson: string | null;
@@ -192,18 +197,35 @@ export const startHomework = (childId: string, homeworkId: string, pin?: string)
 // ── Kid (station token) ──────────────────────────────────────────────────────
 
 export const getProgress = (stationId: string) => request<Progress>("station", `/practice-stations/${stationId}/progress`);
+export const scanHomework = (stationId: string, photo: Blob, signal: AbortSignal) =>
+  request<PageScan>("station", `/practice-stations/${stationId}/scan`, { method: "POST", body: photo, signal });
+export interface LocalGrade { correct: boolean; message: string; progress: Progress }
+export const gradeHomework = (
+  stationId: string, questionId: string, answer: string, submissionId: string,
+  options?: { automatic?: boolean; signal?: AbortSignal },
+) => request<LocalGrade>("station", `/practice-stations/${stationId}/grade`, {
+  ...json({ question_id: questionId, answer, submission_id: submissionId, automatic: options?.automatic }),
+  signal: options?.signal,
+});
 export const nextQuestion = (stationId: string) =>
   request<Progress>("station", `/practice-stations/${stationId}/next`, { method: "POST" });
 
 /** `fresh`: the page changed or the child asked to check, so this is a new reply, even if the words match the last one ("I don't know" again). */
-export function uploadAttempt(stationId: string, jpeg: Blob, fresh = false): Promise<Attempt> {
+export function uploadAttempt(stationId: string, image: Blob, fresh = false): Promise<Attempt> {
   const form = new FormData();
-  form.append("image", jpeg, "page.jpg");
+  const filename = image.type === "image/webp" ? "page.webp" : "page.jpg";
+  form.append("image", image, filename);
   form.append("fresh", fresh ? "1" : "0");
   return request<Attempt>("station", `/practice-stations/${stationId}/attempts`, { method: "POST", body: form });
 }
 
-export const getAttempt = (id: string) => request<Attempt>("station", `/practice-attempts/${id}`);
+export function getAttempt(id: string, opts?: { wait?: number; waitMark?: boolean }): Promise<Attempt> {
+  const qs = new URLSearchParams();
+  if (opts?.wait && opts.wait > 0) qs.set("wait", String(Math.min(20, Math.round(opts.wait))));
+  if (opts?.waitMark) qs.set("wait_mark", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return request<Attempt>("station", `/practice-attempts/${id}${suffix}`);
+}
 
 /** The photo as it was graded, as a blob URL (caller revokes it). The marks on a step are positions on THIS picture. */
 export async function attemptPhotoUrl(id: string): Promise<string> {

@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
 import { addConcept, addJeePilot, importHomework, readHomeworkPhoto, type Child, type GuardianHomework, type PageScan } from "@/lib/api";
+import { shrinkImageFile } from "@/lib/notebook";
 import { Badge, Button, Empty, Field, Icon, PageHeader, Progressbar, SectionTitle, Segmented, dueInfo, inputCls } from "./ui";
 import type { Family, Notify } from "./shared";
 
@@ -121,7 +122,8 @@ function AddHomework({ kids, notify, onAdded }: { kids: Child[]; notify: Notify;
     if (!f.type.startsWith("image/")) { setFile(f); return; }
     setBusy(true);
     try {
-      const r = await readHomeworkPhoto(f);
+      const compact = await shrinkImageFile(f);
+      const r = await readHomeworkPhoto(compact);
       setText((t) => (t.trim() ? `${t.trim()}\n${r.text}` : r.text));
       setScan(r.scan);
     } catch (err) {
@@ -140,7 +142,7 @@ function AddHomework({ kids, notify, onAdded }: { kids: Child[]; notify: Notify;
       if (subject.trim()) f.set("subject", subject.trim());
       if (childId) f.set("child_id", childId);
       if (text.trim()) f.set("text", text);
-      if (file) f.set("file", file);
+      if (file) f.set("file", await shrinkImageFile(file));
       const r = await importHomework(f);
       notify(`Added “${r.title}” (${r.subject}) with ${r.questions} question${r.questions === 1 ? "" : "s"}${r.due_on ? `, due ${r.due_on}` : ""}. It's on the tablet now.`);
       setTitle(""); setSubject(""); setText(""); setFile(null); setScan(null); setShowScan(false);

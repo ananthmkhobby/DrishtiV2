@@ -12,6 +12,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.learner import model
@@ -40,6 +42,17 @@ def topic_key(q: PracticeQuestion, sess: Session | None) -> str:
 
 def item_key(question_id: uuid.UUID) -> str:
     return question_id.hex[:20]
+
+
+def _event_id(child_id: uuid.UUID, key: str) -> uuid.UUID:
+    return uuid.uuid5(child_id, f"{SOURCE}:{key}")
+
+
+async def _insert_once(db: AsyncSession, table, values: dict, keys: list[str]) -> bool:
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    stmt = insert(table).values(**values).on_conflict_do_nothing(index_elements=keys)
+    res = await db.execute(stmt)
+    return res.rowcount == 1
 
 
 def _utc(d: datetime) -> datetime:
@@ -78,37 +91,65 @@ async def _write_finished(db: AsyncSession, child_id: uuid.UUID, attempts: list)
     questions = {q.id: q for q in (await db.execute(select(PracticeQuestion).where(PracticeQuestion.id.in_(qids)))).scalars()}
     sessions = {s.id: s for s in (await db.execute(select(Session).where(Session.id.in_({q.session_id for q in questions.values()})))).scalars()} if questions else {}
     added = 0
-    for when, path, helps, (_station, qid) in sorted(finished, key=lambda f: f[0]):
+    for when, path, helps, (_station, qid) in sorted(finished, key=lambda f: (f[0], str(f[3][1]))):
+        key = item_key(qid)
         q = questions.get(qid)
-        if q is None or item_key(qid) in have:
+        if q is None or key in have:
             continue
         sess = sessions.get(q.session_id)
         subject, topic = subject_key(q.subject or (sess.subject if sess else None)), topic_key(q, sess)
         level = LEVEL.get((q.difficulty or "medium").lower(), 2)
-        db.add(LearningEvent(child_id=child_id, ts=when, source=SOURCE, kind="homework", subject=subject, topic=topic, bloom="apply", level=level,
-                             item_key=item_key(qid), correct=path != "answer_shown", tries_before=0, hints_before=helps, final=True, guess=False,
-                             context={"path": path, "homework": str(q.session_id)}))
+        claimed = await _insert_once(
+            db,
+            LearningEvent.__table__,
+            {
+                "id": _event_id(child_id, key), "child_id": child_id, "ts": when,
+                "source": SOURCE, "kind": "homework", "subject": subject, "topic": topic,
+                "bloom": "apply", "level": level, "item_key": key,
+                "correct": path != "answer_shown", "tries_before": 0, "hints_before": helps,
+                "final": True, "guess": False,
+                "context": {"path": path, "homework": str(q.session_id)},
+            },
+            ["id"],
+        )
+        have.add(key)
+        if not claimed:
+            continue
+        # Read topic state after the claim holds the write lock; refresh any stale copy.
         st = await _state(db, child_id, subject, topic)
-        st.theta, _ = model.update_theta(st.theta, st.n, model.difficulty(level, "apply"), SCORE[path])
+        d = model.difficulty(level, "apply")
+        st.theta, _ = model.update_theta(st.theta, st.n, d, SCORE[path])
         st.n += 1
         st.streak = st.streak + 1 if path == "alone" else 0
         if st.last_seen_at is None or _utc(st.last_seen_at) < when:
             st.last_seen_at, st.last_outcome = when, path
-        have.add(item_key(qid))
-        added += 1
-    if added:
         await db.flush()
+        added += 1
     return added
 
 
-async def _state(db: AsyncSession, child_id: uuid.UUID, subject: str, topic: str) -> ChildTopicState:
-    row = (await db.execute(select(ChildTopicState).where(ChildTopicState.child_id == child_id, ChildTopicState.subject == subject,
-                                                          ChildTopicState.topic == topic))).scalars().first()
-    if row is None:
-        row = ChildTopicState(id=uuid.uuid4(), child_id=child_id, subject=subject, topic=topic, theta=0.0, n=0, bloom={}, streak=0)
-        db.add(row)
-        await db.flush()
-    return row
+async def _state(
+    db: AsyncSession, child_id: uuid.UUID, subject: str, topic: str
+) -> ChildTopicState:
+    await _insert_once(
+        db,
+        ChildTopicState.__table__,
+        {
+            "id": uuid.uuid4(), "child_id": child_id, "subject": subject, "topic": topic,
+            "theta": 0.0, "n": 0, "bloom": {}, "streak": 0,
+        },
+        ["child_id", "subject", "topic"],
+    )
+    return (await db.execute(
+        select(ChildTopicState)
+        .where(
+            ChildTopicState.child_id == child_id,
+            ChildTopicState.subject == subject,
+            ChildTopicState.topic == topic,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalar_one()
 
 
 def band(theta: float, n: int) -> str:
@@ -136,17 +177,27 @@ async def rollup_month(db: AsyncSession, child_id: uuid.UUID, month: date) -> in
         g["finished"] += 1
         g[(e.context or {}).get("path", "alone") if (e.context or {}).get("path") in SCORE else "alone"] += 1
         g["help_rounds"] += e.hints_before or 0
-    existing = {(r.subject, r.topic): r for r in (await db.execute(select(LearningSummary).where(
-        LearningSummary.child_id == child_id, LearningSummary.month == month))).scalars()}
-    for (subject, topic), g in groups.items():
+    for (subject, topic), g in sorted(groups.items()):
         theta = (await _state(db, child_id, subject, topic)).theta
-        row = existing.pop((subject, topic), None)
-        if row is None:
-            row = LearningSummary(child_id=child_id, month=month, subject=subject, topic=topic)
-            db.add(row)
-        for k, v in g.items():
-            setattr(row, k, v)
-        row.theta_end = round(theta, 3)
+        vals = {**g, "theta_end": round(theta, 3)}
+        if not await _insert_once(
+            db,
+            LearningSummary.__table__,
+            {
+                "id": uuid.uuid4(), "child_id": child_id, "month": month,
+                "subject": subject, "topic": topic, **vals,
+            },
+            ["child_id", "month", "subject", "topic"],
+        ):
+            row = (await db.execute(
+                select(LearningSummary)
+                .where(LearningSummary.child_id == child_id, LearningSummary.month == month,
+                       LearningSummary.subject == subject, LearningSummary.topic == topic)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )).scalar_one()
+            for k, v in vals.items():
+                setattr(row, k, v)
     # Never delete a summary whose detailed events were already pruned: only rows we just rebuilt are touched.
     await db.flush()
     return len(groups)
@@ -165,8 +216,14 @@ async def record(db: AsyncSession, child_id: uuid.UUID, now: datetime | None = N
         while m <= this:
             await rollup_month(db, child_id, m)
             m = date(m.year + (m.month == 12), m.month % 12 + 1, 1)
-    states = (await db.execute(select(ChildTopicState).where(ChildTopicState.child_id == child_id, ChildTopicState.n > 0))).scalars().all()
-    sums = (await db.execute(select(LearningSummary).where(LearningSummary.child_id == child_id).order_by(LearningSummary.month))).scalars().all()
+    states = (await db.execute(
+        select(ChildTopicState).where(ChildTopicState.child_id == child_id, ChildTopicState.n > 0)
+        .execution_options(populate_existing=True)
+    )).scalars().all()
+    sums = (await db.execute(
+        select(LearningSummary).where(LearningSummary.child_id == child_id).order_by(LearningSummary.month)
+        .execution_options(populate_existing=True)
+    )).scalars().all()
     by_topic: dict[tuple[str, str], list[LearningSummary]] = defaultdict(list)
     for r in sums:
         by_topic[(r.subject, r.topic)].append(r)

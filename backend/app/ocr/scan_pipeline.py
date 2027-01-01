@@ -354,7 +354,7 @@ def _jpeg_b64(img: np.ndarray, line_height_target: int | None = None) -> str:
     if max(h, w) > 2000:
         s = 2000 / max(h, w)
         img = cv2.resize(img, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82, cv2.IMWRITE_JPEG_OPTIMIZE, 1])
     if not ok:
         raise RuntimeError("could not encode crop")
     return base64.b64encode(buf.tobytes()).decode()
@@ -376,7 +376,7 @@ def _parse_json(content: str) -> dict:
 
 async def _ai_complete(client, model: str, prompt: str, images: list[str]) -> dict:
     r = await client.chat.completions.create(
-        model=model, temperature=0, max_tokens=1800,
+        model=model, temperature=0, max_tokens=1800, timeout=40,
         messages=[{"role": "user", "content": [
             {"type": "text", "text": prompt},
             *({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}", "detail": "high"}} for b in images),
@@ -486,6 +486,36 @@ def _offline_stage(img: np.ndarray, engine: OfflineEngine, subject_key: str | No
     return page_read, lines, boxes, turned, q
 
 
+def scan_homework(data: bytes, subject: str | None) -> ScanResult:
+    """Read even a single digit. Never invoke AI or apply the full-page text minimum."""
+    from io import BytesIO
+
+    from PIL import Image, UnidentifiedImageError
+
+    from app.ocr.practice_engine import _normalize_subject_key
+
+    # Limit decoded size before OpenCV allocates the full frame.
+    try:
+        with Image.open(BytesIO(data), formats=("JPEG", "PNG")) as image:
+            if image.width * image.height > 12_000_000:
+                raise ScanError("PAGE_TOO_LARGE", "Try a smaller picture of your work.")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ScanError("PAGE_UNREADABLE", "I couldn't open that picture. Try again.") from exc
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ScanError("PAGE_UNREADABLE", "I couldn't open that picture. Try again.")
+    engine = get_engine()
+    if engine is None:
+        raise ScanError("NO_LOCAL_READER", "The offline reader is unavailable on this device.")
+    _, lines, _, turned, q = _offline_stage(img, engine, _normalize_subject_key(subject))
+    lines = [line for line in lines if line.text.strip()]
+    if not lines:
+        raise ScanError("PAGE_UNCLEAR", "I couldn't see any writing. Move closer and try again.")
+    return ScanResult(
+        lines, engine.name, rotation=turned, blur=q.blur_score, brightness=q.brightness
+    )
+
+
 async def scan_page(
     data: bytes, *, api_key: str = "", model: str = "gpt-4o", subject: str | None = None,
     engine: OfflineEngine | None = None, client=None,
@@ -501,9 +531,10 @@ async def scan_page(
         subject_key = _normalize_subject_key(subject)
     engine = engine or get_engine()
     if client is None and api_key:
-        from openai import AsyncOpenAI
+        from app import llm_client
 
-        client = AsyncOpenAI(api_key=api_key, timeout=40)
+        client = llm_client.get_chat_client(api_key)
+        model = llm_client.resolve_chat_model(model, vision=True)
 
     if engine is None:
         # No offline reader on this machine: the whole page goes to AI, as it did before this pipeline existed.

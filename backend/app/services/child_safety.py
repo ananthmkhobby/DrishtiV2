@@ -59,15 +59,37 @@ def parent_note(level: str, child_name: str, text: str) -> str:
 
 async def is_safe(texts: list[str], api_key: str) -> bool:
     """True only when the moderation check ran AND flagged nothing. Fails closed."""
+    import asyncio
+
+    from app import llm_client
+    from app.config import get_settings
+
     joined = [t for t in texts if t and t.strip()]
     if not joined:
         return True
-    if not api_key:
+    settings = get_settings()
+    # Always prefer settings.openai_api_key for OpenAI moderation; only accept caller's api_key
+    # when openai_api_key is unset AND we are on an OpenAI URL (not a switched non-OpenAI key).
+    if settings.openai_api_key:
+        mod_key = settings.openai_api_key
+    elif (
+        (settings.llm_provider or "openai").strip().lower() == "openai"
+        and llm_client.is_openai_base_url(llm_client._chat_base_url(settings))
+        and api_key
+        and api_key != (settings.llm_api_key or "")
+    ):
+        mod_key = api_key
+    else:
+        mod_key = ""
+    if not mod_key:
         return False
     try:
-        from openai import AsyncOpenAI
-
-        resp = await AsyncOpenAI(api_key=api_key).moderations.create(model="omni-moderation-latest", input=joined)
+        resp = await asyncio.wait_for(
+            llm_client.get_openai_client(mod_key, settings=settings).moderations.create(
+                model="omni-moderation-latest", input=joined,
+            ),
+            timeout=25,
+        )
         return not any(r.flagged for r in resp.results)
     except Exception as exc:
         logger.warning("moderation unavailable (%s): treating the text as unsafe", exc)

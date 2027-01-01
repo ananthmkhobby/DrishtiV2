@@ -24,10 +24,36 @@ def is_jpeg_or_png(data: bytes) -> bool:
     return data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"
 
 
-async def read_image(upload: UploadFile) -> bytes:
+def is_webp(data: bytes) -> bool:
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def is_image(data: bytes) -> bool:
+    return is_jpeg_or_png(data) or is_webp(data)
+
+
+def image_media_type(data: bytes) -> str:
+    if is_webp(data):
+        return "image/webp"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    return "image/jpeg"
+
+
+def image_extension(data: bytes) -> str:
+    if is_webp(data):
+        return "webp"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    return "jpg"
+
+
+async def read_image(upload: UploadFile, *, allow_webp: bool = False) -> bytes:
     data = await read_limited(upload, MAX_IMAGE_BYTES, "IMAGE_TOO_LARGE")
-    if not is_jpeg_or_png(data):
-        raise ACIError("INVALID_IMAGE_TYPE", "Only JPEG and PNG images are accepted", 400)
+    ok = is_image(data) if allow_webp else is_jpeg_or_png(data)
+    if not ok:
+        msg = "Only JPEG, PNG, and WebP images are accepted" if allow_webp else "Only JPEG and PNG images are accepted"
+        raise ACIError("INVALID_IMAGE_TYPE", msg, 400)
     return data
 
 
