@@ -813,11 +813,20 @@ async def validate_step(
     if result is None and openai_api_key:
         result = await _validate_cloud(prompt, openai_api_key, timeout_sec, system_prompt, cloud_model)
         source = "cloud"
-        if (result and confirm_model and confirm_model != cloud_model
-                and result.get("validation_status") in _MISTAKE_STATUSES):
-            second = await _validate_cloud(prompt, openai_api_key, timeout_sec, system_prompt, confirm_model)
-            if second is not None:
-                result = second
+        if (result and confirm_model and result.get("validation_status") in _MISTAKE_STATUSES):
+            # Compare RESOLVED model IDs so providers where both default to the same model (e.g.
+            # claude-cli sonnet, or single LLM_TEXT_MODEL) never call the exact same model twice.
+            from app import llm_client
+
+            try:
+                res_cloud = llm_client.resolve_chat_model(cloud_model, vision=False)
+                res_confirm = llm_client.resolve_chat_model(confirm_model, vision=False)
+            except Exception:
+                res_cloud, res_confirm = cloud_model, confirm_model
+            if res_confirm != res_cloud:
+                second = await _validate_cloud(prompt, openai_api_key, timeout_sec, system_prompt, confirm_model)
+                if second is not None:
+                    result = second
     if result is None:
         return {
             "validation_status": "ambiguous",
@@ -1716,6 +1725,21 @@ async def _retry_turned(
     return extraction, image_bgr
 
 
+def _is_mark_upright(extraction: dict) -> bool:
+    """
+    True when mistake marking can treat the page as upright (skipping 4 upright_degrees votes):
+    - Numeric steps require verified=True on every step.
+    - Pure-prose steps (where verify_steps skips setting verified) use high-confidence non-disagreed reads.
+    """
+    steps = extraction.get("steps") or []
+    if not steps:
+        return False
+    has_digits = any(any(ch.isdigit() for ch in (s.get("text") or "")) for s in steps)
+    if has_digits:
+        return all(s.get("verified") for s in steps)
+    return not extraction.get("steps_disagreed") and float(extraction.get("overall_confidence", 0.0) or 0.0) >= 0.80
+
+
 def _with_ai(latency: dict) -> dict:
     """The timing record plus what this scan's AI calls cost so far (see app/ai_usage.py)."""
     t = ai_usage.current()
@@ -2004,12 +2028,17 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession, *, image_byte
             image_bgr, question_text, chat_api_key, subject=question.subject,
             model=settings.practice_vision_model, zoom=False,
         )
-        # Launch the blind second read speculatively alongside extraction on math/numeric subjects so
-        # handwritten pages (where RapidOCR usually misses) pay ONE vision round-trip instead of two.
-        # Skip speculative pre-launch on language/history prompts without digits, and always cancel in
-        # `finally` if RapidOCR verifies locally, extraction returns empty/prose-only, or errors out.
+        # Launch the blind second read speculatively alongside extraction ONLY when numeric work is
+        # expected (math/science subjects, numeric/algebraic domain, or a question containing digits).
+        # Prose questions (e.g. English grammar) skip the wasted speculative call; if the child writes
+        # digits anyway, verify_steps still performs the blind read cleanly.
         subj_key = _normalize_subject_key(question.subject)
-        expect_numbers = subj_key not in ("language", "history") or any(ch.isdigit() for ch in question_text)
+        domain_key = (getattr(question, "answer_domain", "") or "").strip().lower()
+        expect_numbers = (
+            subj_key in ("math", "physics", "chemistry")
+            or domain_key in ("numeric", "algebraic")
+            or any(ch.isdigit() for ch in question_text)
+        )
         blind_task: asyncio.Task | None = None
         if chat_api_key and expect_numbers:
             blind_task = asyncio.create_task(
@@ -2067,7 +2096,8 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession, *, image_byte
                 except BaseException:
                     pass
 
-        # Refresh station rotation TTL on any verified read ONLY if an unexpired entry matches the applied turn.
+        # Refresh station rotation TTL ONLY on verified numeric reads (never on unverified prose
+        # confidence alone, so a mis-oriented prose page cannot endlessly renew a stale turn).
         if extraction.get("steps") and all(s.get("verified") for s in extraction["steps"]):
             practice_engine.refresh_station_rotation(station_cache_key, orient_deg, pre_orient_bgr)
 
@@ -2393,7 +2423,7 @@ async def process_attempt(attempt_id: uuid.UUID, db: AsyncSession, *, image_byte
         mark_task = asyncio.create_task(_mark_mistake(image_bgr, dict(extraction["steps"][mbad]), question, validation,
                                                       chat_api_key, settings.practice_aux_vision_model,
                                                       steps=[dict(x) for x in extraction["steps"]], idx=mbad, turned=turned,
-                                                      upright=all(x.get("verified") for x in extraction["steps"]),
+                                                      upright=_is_mark_upright(extraction),
                                                       use_local_ocr=settings.practice_hybrid_ocr_enabled))
         _register_station_mark(station_cache_key, attempt_seq, mark_task)
     column_hint = validation.get("column_hint")

@@ -280,6 +280,10 @@ def _detect_applied_rotation(orig: np.ndarray, rotated: np.ndarray) -> int:
     return 0
 
 
+def _clearly_better_readability(score: float, ref: float) -> bool:
+    return score >= 3 and score >= ref * _VARIANT_MARGIN + 1
+
+
 def _orient_sync_check(
     image_bgr: np.ndarray, key: str | None, is_portrait: bool,
 ) -> tuple[np.ndarray, float | None, bool, int, bool]:
@@ -288,6 +292,7 @@ def _orient_sync_check(
     Returns (oriented_img, base_score, resolved, applied_deg, applied_mirrored).
     """
     import time
+    from concurrent.futures import ThreadPoolExecutor
 
     now = time.monotonic()
     if key is not None:
@@ -297,7 +302,11 @@ def _orient_sync_check(
             if cached_portrait != is_portrait:
                 _orient_cache.pop(key, None)
                 _rot_cache.pop(key, None)
-            elif now - when < _ROT_TTL:
+                hit = None
+            elif now - when >= _ROT_TTL:
+                _orient_cache.pop(key, None)
+                hit = None
+            else:
                 if (deg, mirrored) == (0, False):
                     # One quick readability check confirms the page wasn't turned upside down
                     # since upright was cached, while still skipping OSD + 8-way search.
@@ -320,6 +329,25 @@ def _orient_sync_check(
                     else:
                         return cand, s_cand, True, deg, mirrored
 
+        if hit is None:
+            # When the model already confirmed this station's rotation on handwriting (_rot_cache),
+            # run ONLY 2 parallel readability checks (cached turn vs cached+180) instead of 8 serial
+            # Tesseract passes. Catches any 180-degree flip on readable pages while staying ~6-10x faster.
+            rot_hit = _rot_cache.get(key)
+            if rot_hit is not None:
+                r_deg, r_when, r_portrait = rot_hit
+                if r_portrait != is_portrait or (now - r_when) >= _ROT_TTL:
+                    _rot_cache.pop(key, None)
+                else:
+                    cand = _turn(image_bgr, r_deg, False)
+                    flipped = _turn(image_bgr, (r_deg + 180) % 360, False)
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        s_cand, s_flip = list(pool.map(_readability, (cand, flipped)))
+                    if s_flip is not None and _clearly_better_readability(s_flip, s_cand or 0.0):
+                        _rot_cache.pop(key, None)
+                    else:
+                        return cand, s_cand, True, r_deg, False
+
     out = _rotate_cardinal(image_bgr)
     cardinal_deg = _detect_applied_rotation(image_bgr, out)
     base = _readability(out)
@@ -330,18 +358,22 @@ def _orient_sync_check(
         return out, base, True, cardinal_deg, False
 
     if base is not None:
-        def clearly_better(s: float, ref: float) -> bool:
-            return s >= 3 and s >= ref * _VARIANT_MARGIN + 1
+        # Each Tesseract call spawns an external process (GIL-free): run the 7 remaining variants
+        # in parallel across up to 4 workers while preserving deterministic tie-breaking order.
+        variants = [
+            (deg, mirrored)
+            for mirrored in (False, True)
+            for deg in (0, 90, 180, 270)
+            if (deg, mirrored) != (cardinal_deg, False)
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            scores = list(pool.map(lambda dm: _readability(_turn(image_bgr, dm[0], dm[1])), variants))
 
         best_s, best_key = base, (cardinal_deg, False)
-        for mirrored in (False, True):
-            for deg in (0, 90, 180, 270):
-                if (deg, mirrored) == (cardinal_deg, False):
-                    continue
-                s = _readability(_turn(image_bgr, deg, mirrored))
-                if s is not None and s > best_s:
-                    best_s, best_key = s, (deg, mirrored)
-        if best_key != (cardinal_deg, False) and clearly_better(best_s, base):
+        for dm, s in zip(variants, scores, strict=True):
+            if s is not None and s > best_s:
+                best_s, best_key = s, dm
+        if best_key != (cardinal_deg, False) and _clearly_better_readability(best_s, base):
             logger.info("orient: turning %d degrees%s (reads %.0f words instead of %.0f)", best_key[0], ", mirrored" if best_key[1] else "", best_s, base)
             if key is not None:
                 _orient_cache[key] = (best_key[0], best_key[1], now, is_portrait)

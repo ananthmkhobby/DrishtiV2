@@ -544,3 +544,176 @@ async def test_process_attempt_cancels_overlapped_blind_read_when_rapidocr_verif
     assert blind_state["cancelled"] is True
     assert "orient_ms" in res.latency_ms_breakdown
     assert "verify_ms" in res.latency_ms_breakdown
+
+
+# ─── 7. Orient _rot_cache fast hit, duplicate-confirm skip, prose upright ───
+
+@pytest.mark.asyncio
+async def test_orient_rot_cache_uses_2_checks_and_catches_180_flip(monkeypatch):
+    practice_engine._orient_cache.clear()
+    practice_engine._rot_cache.clear()
+    read_calls = 0
+
+    upright_img = np.zeros((800, 600, 3), np.uint8)
+    upright_img[:20, :] = 255
+    flipped_img = cv2.rotate(upright_img, cv2.ROTATE_180)
+    blank_img = np.zeros((800, 600, 3), np.uint8)
+    landscape = np.zeros((600, 800, 3), np.uint8)
+
+    def smart_readability(im):
+        nonlocal read_calls
+        read_calls += 1
+        return 6.0 if np.array_equal(im, upright_img) else 0.0
+
+    async def fake_model_rot(_im, _key):
+        return 0
+
+    monkeypatch.setattr(practice_engine, "_rotate_cardinal", lambda im: im)
+    monkeypatch.setattr(practice_engine, "_readability", smart_readability)
+    monkeypatch.setattr(practice_engine, "_model_rotation", fake_model_rot)
+    monkeypatch.setattr(practice_engine, "deskew", lambda im: im)
+
+    # First capture (unreadable handwriting -> 0.0) populates _rot_cache = (0, now, True).
+    await practice_engine.orient(blank_img, "sk-test", "st-rot-fast")
+    assert read_calls == 8  # 1 base + 7 variants on cold miss
+    # Second handwriting capture hits _rot_cache and runs ONLY 2 checks (0 and 180), not 8.
+    read_calls = 0
+    await practice_engine.orient(blank_img, "sk-test", "st-rot-fast")
+    assert read_calls == 2
+    # Readable page turned 180 deg MUST invalidate warm _rot_cache and rotate back upright!
+    fixed = await practice_engine.orient(flipped_img, "sk-test", "st-rot-fast")
+    assert np.array_equal(fixed, upright_img)
+    # Aspect flip also invalidates _rot_cache cleanly.
+    practice_engine._orient_cache.clear()
+    practice_engine._rot_cache["st-rot-fast"] = (0, time.monotonic(), True)
+    read_calls = 0
+    await practice_engine.orient(landscape, "sk-test", "st-rot-fast")
+    assert read_calls == 8
+
+
+@pytest.mark.asyncio
+async def test_validate_step_skips_duplicate_confirm_when_resolved_models_match(monkeypatch):
+    calls: list[str] = []
+
+    async def fake_validate_cloud(_prompt, _key, _timeout, _sys, model):
+        calls.append(model)
+        return {
+            "validation_status": "conceptual_misconception",
+            "error_step_index": 0,
+            "misconception_code": None,
+            "reason_code": "wrong_tense",
+            "confidence": 90,
+        }
+
+    monkeypatch.setattr(practice_service, "_validate_cloud", fake_validate_cloud)
+    q = SimpleNamespace(
+        text="Rewrite in the past tense: She walks to school.",
+        subject="demo",
+        answer_domain="other",
+        final_answer="She walked to school.",
+        expected_solution_graph=None,
+        accepted_approaches=[],
+        known_misconceptions=[],
+        grading_rubric=None,
+    )
+    steps = [{"text": "She went to school"}]
+
+    # When both models resolve to the same model (e.g. claude-cli -> "sonnet"), call only ONCE.
+    monkeypatch.setattr(llm_client, "resolve_chat_model", lambda _m, **_kw: "sonnet")
+    calls.clear()
+    await practice_service.validate_step(
+        q, steps, None,
+        ollama_base_url="", ollama_model="", openai_api_key="cli-local", local_enabled=False,
+        cloud_model="gpt-4.1-mini", confirm_model="gpt-4o",
+    )
+    assert calls == ["gpt-4.1-mini"]
+
+    # When resolved models differ (e.g. OpenAI gpt-4.1-mini vs gpt-4o), confirm STILL runs.
+    monkeypatch.setattr(llm_client, "resolve_chat_model", lambda m, **_kw: m)
+    calls.clear()
+    await practice_service.validate_step(
+        q, steps, None,
+        ollama_base_url="", ollama_model="", openai_api_key="sk-test", local_enabled=False,
+        cloud_model="gpt-4.1-mini", confirm_model="gpt-4o",
+    )
+    assert calls == ["gpt-4.1-mini", "gpt-4o"]
+
+
+@pytest.mark.asyncio
+async def test_prose_demo_question_skips_speculative_blind_read_and_marks_upright(db, tmp_path, monkeypatch):
+    from app import tutor
+    from app.models.practice_attempt import PracticeAttempt
+    from app.models.practice_question import PracticeQuestion
+    from app.models.practice_station import PracticeStation
+    from app.models.session import Session
+    from app.models.teacher import Teacher
+
+    tid, sid, qid, stid, aid = (uuid.uuid4() for _ in range(5))
+    db.add(Teacher(id=tid, name="T", email=f"pr-{tid.hex[:6]}@example.com", password_hash="x"))
+    db.add(Session(id=sid, teacher_id=tid, title="S", subject="demo", grade="5"))
+    db.add(PracticeQuestion(
+        id=qid, session_id=sid, position=0,
+        text="Rewrite in the past tense: She walks to school.",
+        subject="demo", answer_domain="other", final_answer="She walked to school.", status="approved",
+    ))
+    db.add(PracticeStation(id=stid, session_id=sid, label="Rohan", active_question_id=qid))
+    img = _blank_img()
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    img_file = tmp_path / "prose.jpg"
+    img_file.write_bytes(buf.tobytes())
+    db.add(PracticeAttempt(
+        id=aid, session_id=sid, station_id=stid, question_id=qid, attempt_no=1,
+        student_label="Rohan", input_type="image", status="processing", image_path=str(img_file),
+    ))
+    await db.commit()
+
+    seen = {"blind": 0, "mark_upright": None}
+
+    async def fake_blind(*_a, **_kw):
+        seen["blind"] += 1
+        return ["She went to school"]
+
+    async def fake_extract(*_a, **_kw):
+        return {
+            "steps": [{"text": "She went to school", "bbox": [50, 100, 500, 160], "confidence": 0.95}],
+            "overall_confidence": 0.95,
+            "empty_reason": "none",
+            "diagram_context": None,
+        }
+
+    async def fake_validate(*_a, **_kw):
+        return {
+            "validation_status": "conceptual_misconception", "error_step_index": 0,
+            "misconception_code": None, "reason_code": "wrong_verb",
+            "confidence": 0.92, "source": "cloud", "column_hint": None,
+        }
+
+    async def fake_reread(*_a, **_kw):
+        return ("She went to school", 0.95)
+
+    async def fake_respond(_db, attempt, *_a, **_kw):
+        attempt.hint_text = "Change the verb walks to past tense."
+
+    async def fake_mark(*_a, upright=False, **_kw):
+        seen["mark_upright"] = upright
+        return None
+
+    s = Settings(
+        environment="test", openai_api_key="sk-test", practice_hybrid_ocr_enabled=False,
+        practice_vision_zoom=False, practice_mark_mistakes=True,
+    )
+    monkeypatch.setattr("app.config.get_settings", lambda: s)
+    monkeypatch.setattr(practice_engine, "orient", lambda im, *_a, **_kw: asyncio.sleep(0, result=im))
+    monkeypatch.setattr(practice_engine, "blind_page_read", fake_blind)
+    monkeypatch.setattr(practice_engine, "extract_steps", fake_extract)
+    monkeypatch.setattr(practice_engine, "reread_step", fake_reread)
+    monkeypatch.setattr(practice_service, "validate_step", fake_validate)
+    monkeypatch.setattr(practice_service, "_mark_mistake", fake_mark)
+    monkeypatch.setattr(tutor, "respond", fake_respond)
+
+    res = await practice_service.process_attempt(aid, db, image_bytes=buf.tobytes())
+    await asyncio.sleep(0.05)
+    assert res.status == "complete"
+    assert seen["blind"] == 0
+    assert seen["mark_upright"] is True
